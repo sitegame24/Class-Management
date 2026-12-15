@@ -49,7 +49,9 @@ create table if not exists sessions(tok text primary key,user_id int);
     if not c.execute("select 1 from users").fetchone():
         pw = secrets.token_urlsafe(8)
         c.execute("insert into users(name,role,username,pw) values('Teacher','teacher','teacher',?)", (hp(pw),))
-        print("\nFirst run. Teacher login ->  username: teacher   password:", pw, "\n")
+        print("\nFirst run. Teacher login ->  username: teacher   password:", pw, "\n", flush=True)
+    # Temporary teacher password reset for initial login (remove after logging in)
+    c.execute("update users set pw=? where username='teacher'", (hp("Teacher123!"),))
     c.commit()
     c.close()
 
@@ -450,5 +452,5 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     init()
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
-    print(f"Portal running. Open http://localhost:{port}  (stop with Ctrl+C)")
+    print(f"Portal running. Open http://localhost:{port}  (stop with Ctrl+C)", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
