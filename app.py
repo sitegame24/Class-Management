@@ -66,6 +66,14 @@ def save(fn, data):
     return name
 
 
+def rm_file(fn):
+    if fn:
+        try:
+            os.remove(os.path.join(UP, fn))
+        except OSError:
+            pass
+
+
 CSS = """
 :root{--bg:#f3f6f8;--s:#fff;--ink:#14212b;--mu:#5b6b78;--ln:#d5dde3;--a:#1f6fb2;--ok:#1f8a70;--bad:#b5446e}
 @media(prefers-color-scheme:dark){:root{--bg:#0f1820;--s:#17232d;--ink:#e8eff4;--mu:#93a4b1;--ln:#2b3b48;--a:#6fa3d8;--ok:#4cbfa3;--bad:#e57aa0}}
@@ -81,7 +89,8 @@ label{display:block;margin:8px 0 2px;font-size:.92rem;color:var(--mu)}
 input,select,textarea,button{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--ln);border-radius:6px;padding:8px 10px;max-width:100%}
 input[type=text],input[type=password],textarea,select{width:100%}textarea{min-height:80px}
 button{background:var(--a);color:#fff;border:0;cursor:pointer;padding:9px 16px;margin-top:10px}
-.row{display:flex;gap:8px;flex-wrap:wrap}.row input{flex:1;min-width:200px}.row button{margin:0}
+button.danger{background:var(--bad)}button.sm{padding:5px 10px;margin-top:0;font-size:.85rem}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row input{flex:1;min-width:200px}.row button{margin:0}
 table{width:100%;border-collapse:collapse;background:var(--s);border:1px solid var(--ln);border-radius:8px}
 td,th{padding:9px 12px;border-top:1px solid var(--ln);text-align:left;vertical-align:top;font-size:.95rem}th{color:var(--mu);font-weight:600;border-top:0}
 .tbl{overflow-x:auto}.tag{font-size:.8rem;border:1px solid var(--ln);border-radius:4px;padding:1px 7px;color:var(--mu)}
@@ -156,7 +165,7 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         if n > MAX_MB * 1024 * 1024 + 200000:
             if n <= 1024 * 1024 * 1024:
-                while n > 0:  # read and discard so the browser can show our message
+                while n > 0:
                     n -= len(self.rfile.read(min(n, 1024 * 1024)))
             return None
         raw = self.rfile.read(n)
@@ -201,6 +210,9 @@ class H(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/item/(\d+)", p)
         if m:
             return self.itempage(u, int(m[1]))
+        m = re.fullmatch(r"/item/(\d+)/edit", p)
+        if m and u["role"] == "teacher":
+            return self.editpage(u, int(m[1]))
         m = re.fullmatch(r"/file/(item|sub)/(\d+)", p)
         if m:
             return self.sendfile(u, m[1], int(m[2]))
@@ -257,10 +269,16 @@ class H(BaseHTTPRequestHandler):
         for i in items:
             dl = ("Due " if i["kind"] == "homework" else "Closes ") + nice(i["due"]) if i["due"] else ""
             last = f'{i["nsub"]} of {n} submitted' if T and i["kind"] != "lesson" else (status(i) if i["kind"] != "lesson" else "")
+            actions = ""
+            if T:
+                actions = (f'<td><div class="row"><a href="/item/{i["id"]}/edit">Edit</a>'
+                           f'<form method="post" action="/item/{i["id"]}/delete" style="display:inline" '
+                           f'onsubmit="return confirm(\'Delete this item?\');"><button class="danger sm">Delete</button></form></div></td>')
             trs += (f'<tr><td><span class="tag">{KINDS[i["kind"]]}</span></td><td><a href="/item/{i["id"]}">{E(i["title"])}</a></td>'
-                    f'<td>{dl}</td><td>{last}</td></tr>')
+                    f'<td>{dl}</td><td>{last}</td>{actions}</tr>')
+        hdr_act = "<th>Actions</th>" if T else ""
         body = f'<p><a href="/">&larr; All classes</a></p><h1>{E(cl["name"])}</h1>'
-        body += (f'<div class="tbl"><table><tr><th></th><th>Title</th><th>Deadline</th><th>Status</th></tr>{trs}</table></div>' if trs else '<p>Nothing posted yet.</p>')
+        body += (f'<div class="tbl"><table><tr><th></th><th>Title</th><th>Deadline</th><th>Status</th>{hdr_act}</tr>{trs}</table></div>' if trs else '<p>Nothing posted yet.</p>')
         if T:
             body += ('<h2>Post something new</h2><form class="box" method="post" enctype="multipart/form-data" action="/class/%d/item">'
                      '<label>Type</label><select name="kind"><option value="lesson">Lesson</option><option value="homework">Homework</option>'
@@ -274,6 +292,26 @@ class H(BaseHTTPRequestHandler):
         c.close()
         self.send(200, page(cl["name"], body, u))
 
+    def editpage(self, u, iid):
+        c = db()
+        i = c.execute("select * from items where id=?", (iid,)).fetchone()
+        c.close()
+        if not i:
+            return self.err(u, "Not found.", 404)
+        opts = "".join(f'<option value="{k}"{" selected" if i["kind"] == k else ""}>{v}</option>' for k, v in KINDS.items())
+        cur_file = f'<p class="mu">Current file: {E(i["fname"])} (leave empty to keep current file)</p>' if i["file"] else ""
+        body = (f'<p><a href="/class/{i["class_id"]}">&larr; Back to class</a></p><h1>Edit item</h1>'
+                f'<form class="box" method="post" enctype="multipart/form-data" action="/item/{iid}/edit">'
+                f'<label>Type</label><select name="kind">{opts}</select>'
+                f'<label>Title</label><input type="text" name="title" value="{E(i["title"])}" required>'
+                f'<label>Instructions (optional)</label><textarea name="info">{E(i["info"])}</textarea>'
+                f'{cur_file}<label>Replace file ({", ".join(sorted(ALLOWED))}; up to {MAX_MB} MB)</label><input type="file" name="file">'
+                f'<label>Opens at (optional)</label><input type="datetime-local" name="opens" value="{E(i["opens"])}">'
+                f'<label>Homework due, or exam closes (optional)</label><input type="datetime-local" name="due" value="{E(i["due"])}">'
+                f'<label>Maximum score (optional)</label><input type="text" name="max_score" value="{E(i["max_score"])}" style="width:120px">'
+                f'<br><button>Save changes</button></form>')
+        self.send(200, page("Edit item", body, u))
+
     def itempage(self, u, iid):
         c = db()
         i = c.execute("select * from items where id=?", (iid,)).fetchone()
@@ -281,6 +319,10 @@ class H(BaseHTTPRequestHandler):
             c.close(); return self.err(u, "Not found.", 404)
         T = u["role"] == "teacher"
         body = f'<p><a href="/class/{i["class_id"]}">&larr; Back to class</a></p><h1>{E(i["title"])}</h1><p><span class="tag">{KINDS[i["kind"]]}</span></p>'
+        if T:
+            body += (f'<div class="row" style="margin-bottom:12px"><a href="/item/{iid}/edit">Edit item</a>'
+                     f'<form method="post" action="/item/{iid}/delete" style="display:inline" '
+                     f'onsubmit="return confirm(\'Delete this item?\');"><button class="danger sm">Delete item</button></form></div>')
         if not T and i["opens"] and now() < i["opens"]:
             c.close()
             return self.send(200, page(i["title"], body + f'<p>This opens on {nice(i["opens"])}.</p>', u))
@@ -409,6 +451,42 @@ class H(BaseHTTPRequestHandler):
                           (int(m[1]), f["kind"], f["title"].strip(), f.get("info", ""), fn, fname, f.get("opens", ""), f.get("due", ""), f.get("max_score", "").strip()))
                 c.commit()
                 return self.go(f"/class/{m[1]}")
+            m = re.fullmatch(r"/item/(\d+)/edit", p)
+            if m and T:
+                iid = int(m[1])
+                cur = c.execute("select * from items where id=?", (iid,)).fetchone()
+                if not cur:
+                    return self.err(u, "Not found.", 404)
+                if f.get("kind") not in KINDS or not f.get("title", "").strip():
+                    return self.err(u, "Choose a type and write a title.")
+                fn, fname = cur["file"], cur["fname"]
+                if "file" in files:
+                    new_fname = files["file"][0]
+                    new_fn = save(*files["file"])
+                    if not new_fn:
+                        return self.err(u, f"That file type is not allowed, or it is larger than {MAX_MB} MB.")
+                    rm_file(cur["file"])
+                    fn, fname = new_fn, new_fname
+                c.execute("update items set kind=?,title=?,info=?,file=?,fname=?,opens=?,due=?,max_score=? where id=?",
+                          (f["kind"], f["title"].strip(), f.get("info", ""), fn, fname,
+                           f.get("opens", ""), f.get("due", ""), f.get("max_score", "").strip(), iid))
+                c.commit()
+                return self.go(f"/item/{iid}")
+            m = re.fullmatch(r"/item/(\d+)/delete", p)
+            if m and T:
+                iid = int(m[1])
+                cur = c.execute("select * from items where id=?", (iid,)).fetchone()
+                if not cur:
+                    return self.err(u, "Not found.", 404)
+                cid = cur["class_id"]
+                subs_rows = c.execute("select file from subs where item_id=?", (iid,)).fetchall()
+                for sr in subs_rows:
+                    rm_file(sr["file"])
+                rm_file(cur["file"])
+                c.execute("delete from subs where item_id=?", (iid,))
+                c.execute("delete from items where id=?", (iid,))
+                c.commit()
+                return self.go(f"/class/{cid}")
             m = re.fullmatch(r"/item/(\d+)/submit", p)
             if m and not T:
                 i = c.execute("select * from items where id=?", (int(m[1]),)).fetchone()
@@ -429,8 +507,7 @@ class H(BaseHTTPRequestHandler):
                     return self.err(u, f"That file type is not allowed, or it is larger than {MAX_MB} MB.")
                 late = 1 if (i["due"] and t > i["due"]) else 0
                 if old:
-                    try: os.remove(os.path.join(UP, old["file"]))
-                    except OSError: pass
+                    rm_file(old["file"])
                     c.execute("update subs set file=?,fname=?,at=?,late=? where id=?", (fn, files["file"][0], t, late, old["id"]))
                 else:
                     c.execute("insert into subs(item_id,student_id,file,fname,at,late) values(?,?,?,?,?,?)", (i["id"], u["id"], fn, files["file"][0], t, late))
