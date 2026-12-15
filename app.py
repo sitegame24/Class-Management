@@ -14,11 +14,21 @@ UP = os.path.join(HERE, "uploads")
 MAX_MB = 25
 ALLOWED = {"pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "jpg", "jpeg", "png", "txt", "mp4"}
 KINDS = {"lesson": "Lesson", "homework": "Homework", "exam": "Exam"}
+INLINE_EXTS = {"pdf", "jpg", "jpeg", "png", "txt", "mp4"}
+MIME_TYPES = {
+    "pdf": "application/pdf",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "txt": "text/plain; charset=utf-8",
+    "mp4": "video/mp4",
+}
 os.makedirs(UP, exist_ok=True)
 
 E = lambda s: html.escape("" if s is None else str(s))
 now = lambda: datetime.now().strftime("%Y-%m-%dT%H:%M")
 nice = lambda t: E(t.replace("T", " ")) if t else ""
+file_ext = lambda fn: fn.rsplit(".", 1)[-1].lower() if fn and "." in fn else ""
 
 
 def db():
@@ -72,6 +82,25 @@ def rm_file(fn):
             os.remove(os.path.join(UP, fn))
         except OSError:
             pass
+
+
+def web_viewer_html(url, fname):
+    ext = file_ext(fname)
+    if ext not in INLINE_EXTS:
+        return ""
+    safe_url = E(url)
+    safe_name = E(fname)
+    if ext == "pdf":
+        media = f'<iframe src="{safe_url}" title="{safe_name}" style="width:100%;height:560px;border:1px solid var(--ln);border-radius:6px;background:#fff"></iframe>'
+    elif ext in {"jpg", "jpeg", "png"}:
+        media = f'<img src="{safe_url}" alt="{safe_name}" style="max-width:100%;height:auto;border-radius:6px;display:block">'
+    elif ext == "mp4":
+        media = f'<video controls preload="metadata" src="{safe_url}" style="width:100%;max-height:520px;border-radius:6px;background:#000"></video>'
+    elif ext == "txt":
+        media = f'<iframe src="{safe_url}" title="{safe_name}" style="width:100%;height:320px;border:1px solid var(--ln);border-radius:6px;background:var(--bg)"></iframe>'
+    else:
+        return ""
+    return f'<div class="box"><b>View on web</b><div style="margin-top:10px">{media}</div></div>'
 
 
 CSS = """
@@ -215,7 +244,9 @@ class H(BaseHTTPRequestHandler):
             return self.editpage(u, int(m[1]))
         m = re.fullmatch(r"/file/(item|sub)/(\d+)", p)
         if m:
-            return self.sendfile(u, m[1], int(m[2]))
+            qs = parse_qs(urlparse(self.path).query)
+            inline = qs.get("view", ["0"])[0] == "1"
+            return self.sendfile(u, m[1], int(m[2]), inline=inline)
         self.err(u, "Page not found.", 404)
 
     def home(self, u):
@@ -329,7 +360,14 @@ class H(BaseHTTPRequestHandler):
         if i["info"]:
             body += f'<div class="box">{E(i["info"]).replace(chr(10), "<br>")}</div>'
         if i["file"]:
-            body += f'<p><a href="/file/item/{iid}">Download: {E(i["fname"])}</a></p>'
+            ext = file_ext(i["fname"])
+            dl_url = f"/file/item/{iid}"
+            vw_url = f"/file/item/{iid}?view=1"
+            if ext in INLINE_EXTS:
+                body += f'<p><a href="{vw_url}" target="_blank" rel="noopener">Open in new tab</a> &middot; <a href="{dl_url}">Download: {E(i["fname"])}</a></p>'
+                body += web_viewer_html(vw_url, i["fname"])
+            else:
+                body += f'<p><a href="{dl_url}">Download: {E(i["fname"])}</a> <span class="mu">(Web preview is not built in for .{E(ext)}; download to view)</span></p>'
         if i["opens"]:
             body += f'<p class="mu">Opens {nice(i["opens"])}</p>'
         if i["due"]:
@@ -345,7 +383,11 @@ class H(BaseHTTPRequestHandler):
                     if r["sid"]:
                         g = (f'<form method="post" action="/grade/{r["sid"]}" class="row"><input type="text" name="score" value="{E(r["score"])}" placeholder="Score">'
                              f'<input type="text" name="feedback" value="{E(r["feedback"])}" placeholder="Feedback"><button>Save</button></form>')
-                        tx = f'<a href="/file/sub/{r["sid"]}">{E(r["fname"])}</a><br><span class="mu">{nice(r["at"])}</span>{" <span class=bad>late</span>" if r["late"] else ""}'
+                        sub_dl = f"/file/sub/{r['sid']}"
+                        sub_vw = f"/file/sub/{r['sid']}?view=1"
+                        vw_link = f' &middot; <a href="{sub_vw}" target="_blank" rel="noopener">View</a>' if file_ext(r["fname"]) in INLINE_EXTS else ""
+                        tx = (f'<a href="{sub_dl}">{E(r["fname"])}</a>{vw_link}<br>'
+                              f'<span class="mu">{nice(r["at"])}</span>{" <span class=bad>late</span>" if r["late"] else ""}')
                     else:
                         g, tx = "", '<span class="mu">Not submitted</span>'
                     trs += f'<tr><td>{E(r["name"])}</td><td>{tx}</td><td>{g}</td></tr>'
@@ -354,7 +396,10 @@ class H(BaseHTTPRequestHandler):
                 s = c.execute("select * from subs where item_id=? and student_id=?", (iid, u["id"])).fetchone()
                 body += "<h2>Your work</h2>"
                 if s:
-                    body += f'<div class="box">{status(s)}<br>File: <a href="/file/sub/{s["id"]}">{E(s["fname"])}</a> <span class="mu">({nice(s["at"])})</span>'
+                    sub_dl = f"/file/sub/{s['id']}"
+                    sub_vw = f"/file/sub/{s['id']}?view=1"
+                    vw_link = f' &middot; <a href="{sub_vw}" target="_blank" rel="noopener">View on web</a>' if file_ext(s["fname"]) in INLINE_EXTS else ""
+                    body += f'<div class="box">{status(s)}<br>File: <a href="{sub_dl}">{E(s["fname"])}</a>{vw_link} <span class="mu">({nice(s["at"])})</span>'
                     if s["feedback"]:
                         body += f'<br>Feedback: {E(s["feedback"])}'
                     body += "</div>"
@@ -372,7 +417,7 @@ class H(BaseHTTPRequestHandler):
         c.close()
         self.send(200, page(i["title"], body, u))
 
-    def sendfile(self, u, kind, rid):
+    def sendfile(self, u, kind, rid, inline=False):
         c = db()
         if kind == "item":
             r = c.execute("select * from items where id=?", (rid,)).fetchone()
@@ -385,7 +430,14 @@ class H(BaseHTTPRequestHandler):
             return self.err(u, "File not found.", 404)
         with open(os.path.join(UP, r["file"]), "rb") as fh:
             data = fh.read()
-        self.send(200, data, "application/octet-stream", [("Content-Disposition", "attachment; filename*=UTF-8''" + quote(r["fname"]))])
+        ext = file_ext(r["fname"])
+        if inline and ext in INLINE_EXTS:
+            ctype = MIME_TYPES.get(ext, "application/octet-stream")
+            disp = "inline"
+        else:
+            ctype = "application/octet-stream"
+            disp = "attachment"
+        self.send(200, data, ctype, [("Content-Disposition", f"{disp}; filename*=UTF-8''" + quote(r["fname"]))])
 
     # ---------- POST ----------
     def do_POST(self):
