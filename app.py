@@ -827,7 +827,7 @@ class H(BaseHTTPRequestHandler):
                          f'<input type="text" name="default_score" placeholder="{mx_ph}" style="width:140px">'
                          f'<input type="text" name="default_feedback" placeholder="មតិយោបល់លំនាំដើម" style="width:180px">'
                          f'<button type="submit" class="secondary sm">បំពេញអ្នកមិនទាន់មានពិន្ទុ</button></form></div>')
-                rows = c.execute("select u.name,s.id sid,s.fname,s.at,s.late,s.score,s.feedback from users u join enroll e on e.student_id=u.id "
+                rows = c.execute("select u.name,s.id sid,s.file sfile,s.fname,s.at,s.late,s.score,s.feedback from users u join enroll e on e.student_id=u.id "
                                  "left join subs s on s.item_id=? and s.student_id=u.id where e.class_id=? order by u.name", (iid, i["class_id"])).fetchall()
                 trs = ""
                 for r in rows:
@@ -839,7 +839,7 @@ class H(BaseHTTPRequestHandler):
                              f'<button class="sm">រក្សាទុក</button></form>')
                         sub_dl = f"/file/sub/{r['sid']}"
                         sub_vw = f"/file/sub/{r['sid']}?view=1"
-                        sub_sz = fmt_size(c.execute("select file from subs where id=?", (r["sid"],)).fetchone()["file"])
+                        sub_sz = fmt_size(r["sfile"])
                         sub_sz_txt = f" ({E(sub_sz)})" if sub_sz else ""
                         vw_link = f' &middot; <a href="{sub_vw}" target="_blank" rel="noopener">មើល</a>' if file_ext(r["fname"]) in INLINE_EXTS else ""
                         tx = (f'<a href="{sub_dl}">{E(r["fname"])}</a>{sub_sz_txt}{vw_link}<br>'
@@ -1203,28 +1203,43 @@ class H(BaseHTTPRequestHandler):
                 return self.go("/students", msg="បានលុបគណនីសិស្សចេញរួចរាល់។")
             m = re.fullmatch(r"/class/(\d+)/item", p)
             if m and T:
-                base_cid = int(m[1])
-                if f.get("kind") not in KINDS or not f.get("title", "").strip():
-                    return self.err(u, "សូមជ្រើសរើសប្រភេទ និងបញ្ចូលចំណងជើង។")
-                fn = fname = ""
-                if "file" in files:
-                    fname = files["file"][0]
-                    fn = save(*files["file"])
-                    if not fn:
-                        return self.err(u, f"ប្រភេទឯកសារនេះមិនត្រូវបានអនុញ្ញាត ឬមានទំហំធំជាង {MAX_MB} MB។")
-                resub = 1 if f.get("allow_resubmit") == "1" else 0
-                lk = safe_external_url(f.get("link_url", ""))
-                target_cids = [int(k[8:]) for k in f if re.fullmatch(r"extra_c\d+", k)]
-                if base_cid not in target_cids:
-                    target_cids.insert(0, base_cid)
-                for idx, tcid in enumerate(target_cids):
-                    use_fn = fn if idx == 0 else copy_stored_file(fn)
-                    c.execute("insert into items(class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit,submissions_open,link_url) values(?,?,?,?,?,?,?,?,?,?,1,?)",
-                              (tcid, f["kind"], f["title"].strip(), f.get("info", ""), use_fn, fname if use_fn else "",
-                               f.get("opens", ""), f.get("due", ""), f.get("max_score", "").strip(), resub, lk))
-                log_act(c, u["id"], "បង្ហោះធាតុថ្មី", f"{f['title'].strip()} ({len(target_cids)} ថ្នាក់)")
-                c.commit()
-                return self.go(f"/class/{base_cid}", msg=f"បានបង្ហោះទៅកាន់ថ្នាក់ចំនួន {len(target_cids)} ដោយជោគជ័យ។")
+                try:
+                    base_cid = int(m[1])
+                    kind = (f.get("kind") or "").strip()
+                    title = (f.get("title") or "").strip()
+                    if kind not in KINDS or not title:
+                        return self.err(u, "សូមជ្រើសរើសប្រភេទ និងបញ្ចូលចំណងជើង។")
+                    fn = fname = ""
+                    if "file" in files and files["file"][0] and files["file"][1]:
+                        fname = files["file"][0]
+                        fn = save(*files["file"])
+                        if not fn:
+                            return self.err(u, f"ប្រភេទឯកសារនេះមិនត្រូវបានអនុញ្ញាត ឬមានទំហំធំជាង {MAX_MB} MB។")
+                    resub = 1 if f.get("allow_resubmit") == "1" else 0
+                    lk = safe_external_url(f.get("link_url", ""))
+                    target_cids = []
+                    for k in f:
+                        if re.fullmatch(r"extra_c\d+", k):
+                            tc = int(k[8:])
+                            if c.execute("select 1 from classes where id=?", (tc,)).fetchone() and tc not in target_cids:
+                                target_cids.append(tc)
+                    if base_cid not in target_cids:
+                        target_cids.insert(0, base_cid)
+                    for idx, tcid in enumerate(target_cids):
+                        if idx == 0:
+                            use_fn = fn or ""
+                        else:
+                            use_fn = copy_stored_file(fn) if (fn and os.path.isfile(os.path.join(UP, fn))) else ""
+                        use_fname = fname if use_fn else ""
+                        c.execute("insert into items(class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit,submissions_open,link_url) values(?,?,?,?,?,?,?,?,?,?,1,?)",
+                                  (tcid, kind, title, f.get("info", ""), use_fn, use_fname,
+                                   f.get("opens", ""), f.get("due", ""), (f.get("max_score") or "").strip(), resub, lk))
+                    log_act(c, u["id"], "បង្ហោះធាតុថ្មី", f"{title} ({len(target_cids)} ថ្នាក់)")
+                    c.commit()
+                    return self.go(f"/class/{base_cid}", msg=f"បានបង្ហោះទៅកាន់ថ្នាក់ចំនួន {len(target_cids)} ដោយជោគជ័យ។")
+                except Exception as exc:
+                    c.rollback()
+                    return self.err(u, f"មិនអាចបង្ហោះធាតុបានទេ៖ {exc}", 500)
             m = re.fullmatch(r"/item/(\d+)/edit", p)
             if m and T:
                 iid = int(m[1])
@@ -1237,7 +1252,7 @@ class H(BaseHTTPRequestHandler):
                 if f.get("remove_file") == "1":
                     rm_file(cur["file"])
                     fn = fname = ""
-                if "file" in files:
+                if "file" in files and files["file"][0] and files["file"][1]:
                     new_fname = files["file"][0]
                     new_fn = save(*files["file"])
                     if not new_fn:
@@ -1379,6 +1394,6 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     init()
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
+    port = int(os.environ.get("PORT", sys.argv[1] if len(sys.argv) > 1 else 8000))
     print(f"Portal running. Open http://localhost:{port}  (stop with Ctrl+C)", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
