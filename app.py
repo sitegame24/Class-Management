@@ -42,6 +42,16 @@ nice = lambda t: E(t.replace("T", " ")) if t else ""
 file_ext = lambda fn: fn.rsplit(".", 1)[-1].lower() if fn and "." in fn else ""
 
 
+def to_int(val, default=None):
+    try:
+        s = ("" if val is None else str(val)).strip()
+        if not s:
+            return default
+        return int(s)
+    except (ValueError, TypeError):
+        return default
+
+
 def safe_external_url(u):
     s = (u or "").strip()
     if not s:
@@ -430,13 +440,13 @@ class H(BaseHTTPRequestHandler):
                                         '<p><a href="javascript:history.back()">ត្រឡប់ក្រោយ</a></p>', u))
 
     def form(self):
-        n = int(self.headers.get("Content-Length", 0))
+        n = to_int(self.headers.get("Content-Length", 0), 0)
         if n > MAX_MB * 1024 * 1024 + 200000:
             if n <= 1024 * 1024 * 1024:
                 while n > 0:
                     n -= len(self.rfile.read(min(n, 1024 * 1024)))
             return None
-        raw = self.rfile.read(n)
+        raw = self.rfile.read(max(0, n))
         ct = self.headers.get("Content-Type", "")
         f, files = {}, {}
         if ct.startswith("multipart/"):
@@ -444,6 +454,8 @@ class H(BaseHTTPRequestHandler):
                 b"Content-Type: " + ct.encode() + b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
             for p in msg.iter_parts():
                 name = p.get_param("name", header="content-disposition")
+                if not name:
+                    continue
                 fn = p.get_filename()
                 data = p.get_payload(decode=True) or b""
                 if fn is not None:
@@ -1148,13 +1160,14 @@ class H(BaseHTTPRequestHandler):
                         c.execute("update users set pw=? where id=?", (hp(pw), sid))
                     log_act(c, u["id"], "កែទិន្នន័យសិស្ស", un)
                 for k in f:
-                    if re.fullmatch(r"c\d+", k):
-                        c.execute("insert or ignore into enroll values(?,?)", (sid, int(k[1:])))
+                    m_c = re.fullmatch(r"c(\d+)", k)
+                    if m_c:
+                        c.execute("insert or ignore into enroll values(?,?)", (sid, int(m_c[1])))
                 c.commit()
                 return self.go("/students", msg="បានរក្សាទុកទិន្នន័យសិស្សដោយជោគជ័យ។")
             if p == "/students/bulk" and T:
                 lines = [ln.strip() for ln in (f.get("bulk_lines", "") or "").splitlines() if ln.strip()]
-                selected_cids = [int(k[1:]) for k in f if re.fullmatch(r"c\d+", k)]
+                selected_cids = [int(m_c[1]) for k in f if (m_c := re.fullmatch(r"c(\d+)", k))]
                 added_cnt = 0
                 for ln in lines:
                     parts = [x.strip() for x in ln.split(",")]
@@ -1179,10 +1192,9 @@ class H(BaseHTTPRequestHandler):
                 c.commit()
                 return self.go("/students", msg=f"បានដំណើរការបញ្ចូលសិស្សជាក្រុម (បន្ថែមគណនីថ្មី {added_cnt} នាក់)។")
             if p == "/students/unenroll" and T:
-                try:
-                    sid = int(f.get("student_id", "0"))
-                    cid = int(f.get("class_id", "0"))
-                except ValueError:
+                sid = to_int(f.get("student_id"))
+                cid = to_int(f.get("class_id"))
+                if not sid or not cid:
                     return self.err(u, "ទិន្នន័យមិនត្រឹមត្រូវ។")
                 c.execute("delete from enroll where student_id=? and class_id=?", (sid, cid))
                 log_act(c, u["id"], "ដកសិស្សចេញពីថ្នាក់", f"sid={sid}, cid={cid}")
@@ -1219,9 +1231,10 @@ class H(BaseHTTPRequestHandler):
                     lk = safe_external_url(f.get("link_url", ""))
                     target_cids = []
                     for k in f:
-                        if re.fullmatch(r"extra_c\d+", k):
-                            tc = int(k[8:])
-                            if c.execute("select 1 from classes where id=?", (tc,)).fetchone() and tc not in target_cids:
+                        m_ex = re.fullmatch(r"extra_c(\d+)", k)
+                        if m_ex:
+                            tc = to_int(m_ex[1])
+                            if tc and c.execute("select 1 from classes where id=?", (tc,)).fetchone() and tc not in target_cids:
                                 target_cids.append(tc)
                     if base_cid not in target_cids:
                         target_cids.insert(0, base_cid)
@@ -1274,9 +1287,8 @@ class H(BaseHTTPRequestHandler):
                 cur = c.execute("select * from items where id=?", (iid,)).fetchone()
                 if not cur:
                     return self.err(u, "រកមិនឃើញទិន្នន័យនេះទេ។", 404)
-                try:
-                    tcid = int(f.get("target_cid", "0"))
-                except ValueError:
+                tcid = to_int(f.get("target_cid"))
+                if not tcid:
                     return self.err(u, "ថ្នាក់គោលដៅមិនត្រឹមត្រូវ។")
                 if not c.execute("select 1 from classes where id=?", (tcid,)).fetchone():
                     return self.err(u, "រកមិនឃើញថ្នាក់គោលដៅទេ។", 404)
@@ -1394,6 +1406,6 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     init()
-    port = int(os.environ.get("PORT", sys.argv[1] if len(sys.argv) > 1 else 8000))
+    port = to_int(os.environ.get("PORT")) or to_int(sys.argv[1] if len(sys.argv) > 1 else None, 8000)
     print(f"Portal running. Open http://localhost:{port}  (stop with Ctrl+C)", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
