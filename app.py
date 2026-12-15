@@ -283,9 +283,17 @@ html[data-theme="dark"]{--bg:#0f1820;--s:#17232d;--ink:#e8eff4;--mu:#93a4b1;--ln
 @media(prefers-color-scheme:dark){html:not([data-theme="light"]){--bg:#0f1820;--s:#17232d;--ink:#e8eff4;--mu:#93a4b1;--ln:#2b3b48;--a:#6fa3d8;--ok:#4cbfa3;--bad:#e57aa0;--warn:#e5a94c}}
 *{box-sizing:border-box}html{scroll-behavior:smooth}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "Khmer OS Battambang","Battambang",Arial,sans-serif}
-header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 20px;background:var(--s);border-bottom:1px solid var(--ln);flex-wrap:wrap;position:sticky;top:0;z-index:20}
-header a,main a{color:var(--a)}.brand{font-weight:700;text-decoration:none;font-size:1.05rem}
-.nav-links{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:.92rem}
+header{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:10px 24px;background:var(--s);border-bottom:1px solid var(--ln);flex-wrap:wrap;position:sticky;top:0;z-index:20;box-shadow:0 1px 4px rgba(0,0,0,.04)}
+header a,main a{color:var(--a)}
+.brand{font-weight:700;text-decoration:none;font-size:1.1rem;color:var(--ink)!important;display:inline-flex;align-items:center;gap:8px;white-space:nowrap}
+.nav-links{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:.92rem}
+.nav-links > a,.nav-links > button,.nav-user{display:inline-flex;align-items:center;padding:6px 12px;border-radius:8px;line-height:1.35;margin:0;border:1px solid transparent;background:transparent;color:var(--ink);text-decoration:none;font-size:.92rem;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+.nav-links > a:hover,.nav-links > button:hover{background:var(--bg);border-color:var(--ln);color:var(--a)}
+.nav-user{color:var(--mu);font-weight:600;cursor:default;pointer-events:none}
+.nav-divider{width:1px;height:20px;background:var(--ln);margin:0 4px}
+.nav-links > .nav-theme{border:1px solid var(--ln);color:var(--a)}
+.nav-links > .nav-logout{color:var(--bad)}
+.nav-links > .nav-logout:hover{background:rgba(181,68,110,.08);border-color:rgba(181,68,110,.3);color:var(--bad)}
 main{max-width:960px;margin:0 auto;padding:24px 16px 84px}
 h1{margin:0 0 12px;font-size:1.65rem}h2{font-size:1.2rem;margin:28px 0 10px}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:16px}
@@ -388,17 +396,30 @@ def notice_banner(qs):
 
 
 def page(title, body, u=None, qs=None):
-    if u:
+     if u:
         extra_nav = ""
         if u["role"] == "teacher":
-            extra_nav = '<a href="/students">សិស្ស</a><a href="/backup">Backup</a><a href="/logs">កំណត់ហេតុ</a>'
-        who = (f'<div class="nav-links"><span>{E(u["name"])}</span>'
-               f'{extra_nav}'
-               f'<a href="/password">ប្តូរពាក្យសម្ងាត់</a>'
-               f'<button type="button" class="secondary sm" onclick="toggleTheme()">ពន្លឺ / ងងឹត</button>'
-               f'<a href="/logout">ចាកចេញ</a></div>')
+            extra_nav = (
+                '<a href="/students">សិស្ស</a>'
+                '<a href="/backup">បម្រុងទុក</a>'
+                '<a href="/logs">កំណត់ហេតុ</a>'
+            )
+        who = (
+            '<div class="nav-links">'
+            f'<span class="nav-user">{E(u["name"])}</span>'
+            '<span class="nav-divider"></span>'
+            f'{extra_nav}'
+            '<a href="/password">ប្តូរពាក្យសម្ងាត់</a>'
+            '<button type="button" class="nav-theme" onclick="toggleTheme()">ពន្លឺ / ងងឹត</button>'
+            '<a href="/logout" class="nav-logout">ចាកចេញ</a>'
+            '</div>'
+        )
     else:
-        who = '<div class="nav-links"><button type="button" class="secondary sm" onclick="toggleTheme()">ពន្លឺ / ងងឹត</button></div>'
+        who = (
+            '<div class="nav-links">'
+            '<button type="button" class="nav-theme" onclick="toggleTheme()">ពន្លឺ / ងងឹត</button>'
+            '</div>'
+        )
     bn = notice_banner(qs or {})
     top_btn = '<button type="button" class="secondary top-btn" onclick="window.scrollTo({top:0,behavior:\'smooth\'})">&uarr; ទៅលើ</button>' if u else ""
     return (f'<!doctype html><html lang="km"><head><meta charset="utf-8">'
