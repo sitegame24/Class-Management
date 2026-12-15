@@ -396,7 +396,7 @@ def notice_banner(qs):
 
 
 def page(title, body, u=None, qs=None):
-         if u:
+    if u:
         extra_nav = ""
         if u["role"] == "teacher":
             extra_nav = (
