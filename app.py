@@ -41,6 +41,21 @@ nice = lambda t: E(t.replace("T", " ")) if t else ""
 file_ext = lambda fn: fn.rsplit(".", 1)[-1].lower() if fn and "." in fn else ""
 
 
+def fmt_size(fn):
+    if not fn:
+        return ""
+    p = os.path.join(UP, fn)
+    try:
+        sz = os.path.getsize(p)
+    except OSError:
+        return ""
+    if sz < 1024:
+        return f"{sz} B"
+    if sz < 1024 * 1024:
+        return f"{sz / 1024:.1f} KB"
+    return f"{sz / (1024 * 1024):.1f} MB"
+
+
 def db():
     c = sqlite3.connect(DB)
     c.row_factory = sqlite3.Row
@@ -68,11 +83,14 @@ def init():
 create table if not exists users(id integer primary key,name text,role text,username text unique,pw text);
 create table if not exists classes(id integer primary key,name text);
 create table if not exists enroll(student_id int,class_id int,primary key(student_id,class_id));
-create table if not exists items(id integer primary key,class_id int,kind text,title text,info text,file text,fname text,opens text,due text,max_score text,allow_resubmit int default 0);
+create table if not exists items(id integer primary key,class_id int,kind text,title text,info text,file text,fname text,opens text,due text,max_score text,allow_resubmit int default 0,submissions_open int default 1);
 create table if not exists subs(id integer primary key,item_id int,student_id int,file text,fname text,at text,late int,score text,feedback text,unique(item_id,student_id));
 create table if not exists sessions(tok text primary key,user_id int,csrf text);
+create table if not exists item_views(item_id int,student_id int,viewed_at text,primary key(item_id,student_id));
+create table if not exists comments(id integer primary key,item_id int,user_id int,body text,at text);
 """)
     ensure_col(c, "items", "allow_resubmit", "int default 0")
+    ensure_col(c, "items", "submissions_open", "int default 1")
     ensure_col(c, "sessions", "csrf", "text default ''")
     if not c.execute("select 1 from users").fetchone():
         pw = secrets.token_urlsafe(8)
@@ -94,6 +112,22 @@ def save(fn, data):
     return name
 
 
+def copy_stored_file(fn):
+    if not fn:
+        return ""
+    src = os.path.join(UP, fn)
+    if not os.path.isfile(src):
+        return ""
+    ext = file_ext(fn)
+    new_name = uuid.uuid4().hex + ("." + ext if ext else "")
+    try:
+        with open(src, "rb") as rf, open(os.path.join(UP, new_name), "wb") as wf:
+            wf.write(rf.read())
+        return new_name
+    except OSError:
+        return ""
+
+
 def rm_file(fn):
     if fn:
         try:
@@ -110,6 +144,8 @@ def delete_item_data(c, iid):
         rm_file(sr["file"])
     rm_file(cur["file"])
     c.execute("delete from subs where item_id=?", (iid,))
+    c.execute("delete from item_views where item_id=?", (iid,))
+    c.execute("delete from comments where item_id=?", (iid,))
     c.execute("delete from items where id=?", (iid,))
     return cur
 
@@ -121,41 +157,107 @@ def web_viewer_html(url, fname):
     safe_url = E(url)
     safe_name = E(fname)
     if ext == "pdf":
-        media = f'<iframe src="{safe_url}" title="{safe_name}" style="width:100%;height:560px;border:1px solid var(--ln);border-radius:6px;background:#fff"></iframe>'
+        media = (f'<iframe id="pv-frame" src="{safe_url}" title="{safe_name}" '
+                 f'style="width:100%;height:560px;border:1px solid var(--ln);border-radius:8px;background:#fff"></iframe>')
     elif ext in {"jpg", "jpeg", "png"}:
-        media = f'<img src="{safe_url}" alt="{safe_name}" style="max-width:100%;height:auto;border-radius:6px;display:block">'
+        media = (f'<img id="pv-img" src="{safe_url}" alt="{safe_name}" '
+                 f'style="max-width:100%;height:auto;border-radius:8px;display:block;margin:0 auto">')
     elif ext == "mp4":
-        media = f'<video controls preload="metadata" src="{safe_url}" style="width:100%;max-height:520px;border-radius:6px;background:#000"></video>'
+        media = (f'<video id="pv-vid" controls preload="metadata" src="{safe_url}" '
+                 f'style="width:100%;max-height:520px;border-radius:8px;background:#000"></video>')
     elif ext == "txt":
-        media = f'<iframe src="{safe_url}" title="{safe_name}" style="width:100%;height:320px;border:1px solid var(--ln);border-radius:6px;background:var(--bg)"></iframe>'
+        media = (f'<iframe id="pv-frame" src="{safe_url}" title="{safe_name}" '
+                 f'style="width:100%;height:320px;border:1px solid var(--ln);border-radius:8px;background:var(--bg)"></iframe>')
     else:
         return ""
-    return f'<div class="box"><b>មើលលើគេហទំព័រ (View on web)</b><div style="margin-top:10px">{media}</div></div>'
+    fs_btn = ('<button type="button" class="secondary sm" onclick="toggleFullscreen()">ពង្រីកពេញអេក្រង់</button>'
+              if ext in {"pdf", "jpg", "jpeg", "png", "mp4"} else "")
+    return (f'<div class="box"><div class="row" style="justify-content:space-between;margin-bottom:10px">'
+            f'<b>មើលលើគេហទំព័រ (View on web)</b>{fs_btn}</div><div id="pv-wrap">{media}</div></div>')
 
 
 CSS = """
-:root{--bg:#f3f6f8;--s:#fff;--ink:#14212b;--mu:#5b6b78;--ln:#d5dde3;--a:#1f6fb2;--ok:#1f8a70;--bad:#b5446e}
-@media(prefers-color-scheme:dark){:root{--bg:#0f1820;--s:#17232d;--ink:#e8eff4;--mu:#93a4b1;--ln:#2b3b48;--a:#6fa3d8;--ok:#4cbfa3;--bad:#e57aa0}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "Khmer OS Battambang","Battambang",Arial,sans-serif}
-header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 20px;background:var(--s);border-bottom:1px solid var(--ln);flex-wrap:wrap}
-header a,main a{color:var(--a)}.brand{font-weight:700;text-decoration:none}
-.nav-links{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:.95rem}
-main{max-width:920px;margin:0 auto;padding:24px 16px 64px}h1{margin:0 0 12px;font-size:1.65rem}h2{font-size:1.2rem;margin:28px 0 8px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;margin-bottom:16px}
-.card{display:flex;flex-direction:column;gap:4px;background:var(--s);border:1px solid var(--ln);border-radius:8px;padding:16px;text-decoration:none;color:var(--ink)!important}
-.card span,.mu{color:var(--mu);font-size:.92rem}
-form.box,.box{background:var(--s);border:1px solid var(--ln);border-radius:8px;padding:16px;margin:12px 0}
-label{display:block;margin:8px 0 2px;font-size:.92rem;color:var(--mu)}
+:root{--bg:#f3f6f8;--s:#fff;--ink:#14212b;--mu:#5b6b78;--ln:#d5dde3;--a:#1f6fb2;--ok:#1f8a70;--bad:#b5446e;--warn:#b36b00}
+html[data-theme="dark"]{--bg:#0f1820;--s:#17232d;--ink:#e8eff4;--mu:#93a4b1;--ln:#2b3b48;--a:#6fa3d8;--ok:#4cbfa3;--bad:#e57aa0;--warn:#e5a94c}
+@media(prefers-color-scheme:dark){html:not([data-theme="light"]){--bg:#0f1820;--s:#17232d;--ink:#e8eff4;--mu:#93a4b1;--ln:#2b3b48;--a:#6fa3d8;--ok:#4cbfa3;--bad:#e57aa0;--warn:#e5a94c}}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "Khmer OS Battambang","Battambang",Arial,sans-serif}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 20px;background:var(--s);border-bottom:1px solid var(--ln);flex-wrap:wrap;position:sticky;top:0;z-index:20}
+header a,main a{color:var(--a)}.brand{font-weight:700;text-decoration:none;font-size:1.05rem}
+.nav-links{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:.92rem}
+main{max-width:940px;margin:0 auto;padding:24px 16px 84px}
+h1{margin:0 0 12px;font-size:1.65rem}h2{font-size:1.2rem;margin:28px 0 10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px;margin-bottom:16px}
+.card{display:flex;flex-direction:column;justify-content:space-between;gap:8px;background:var(--s);border:1px solid var(--ln);border-radius:10px;padding:16px;color:var(--ink)!important}
+.card span,.mu{color:var(--mu);font-size:.9rem}
+form.box,.box{background:var(--s);border:1px solid var(--ln);border-radius:10px;padding:16px;margin:12px 0}
+.banner{background:var(--s);border-left:4px solid var(--ok);border-top:1px solid var(--ln);border-right:1px solid var(--ln);border-bottom:1px solid var(--ln);border-radius:8px;padding:10px 14px;margin-bottom:16px;color:var(--ok);font-weight:600}
+label{display:block;margin:8px 0 3px;font-size:.92rem;color:var(--mu)}
 input,select,textarea,button{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--ln);border-radius:6px;padding:8px 10px;max-width:100%}
-input[type=text],input[type=password],textarea,select{width:100%}textarea{min-height:80px}
-button{background:var(--a);color:#fff;border:0;cursor:pointer;padding:8px 16px;margin-top:10px}
-button.danger{background:var(--bad)}button.secondary{background:transparent;color:var(--a);border:1px solid var(--ln)}button.sm{padding:5px 10px;margin-top:0;font-size:.85rem}
-.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row input{flex:1;min-width:160px}.row button{margin:0}
-table{width:100%;border-collapse:collapse;background:var(--s);border:1px solid var(--ln);border-radius:8px}
-td,th{padding:9px 12px;border-top:1px solid var(--ln);text-align:left;vertical-align:top;font-size:.95rem}th{color:var(--mu);font-weight:600;border-top:0}
-.tbl{overflow-x:auto}.tag{font-size:.82rem;border:1px solid var(--ln);border-radius:4px;padding:1px 7px;color:var(--mu)}
-.ok{color:var(--ok)}.bad{color:var(--bad)}td input[type=text]{width:auto;min-width:70px}
+input[type=text],input[type=password],textarea,select{width:100%}textarea{min-height:84px}
+input[type=checkbox]{width:auto;accent-color:var(--a)}
+button{background:var(--a);color:#fff;border:0;cursor:pointer;padding:8px 16px;margin-top:10px;border-radius:6px}
+button:hover{opacity:.92}button:disabled{opacity:.55;cursor:not-allowed}
+button.danger{background:var(--bad)}button.warn{background:var(--warn);color:#fff}
+button.secondary{background:transparent;color:var(--a);border:1px solid var(--ln)}
+button.sm{padding:5px 10px;margin-top:0;font-size:.84rem}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row input[type=text]{flex:1;min-width:160px}.row button{margin:0}
+table{width:100%;border-collapse:collapse;background:var(--s);border:1px solid var(--ln);border-radius:10px;overflow:hidden}
+td,th{padding:9px 12px;border-top:1px solid var(--ln);text-align:left;vertical-align:top;font-size:.94rem}
+th{color:var(--mu);font-weight:600;border-top:0;background:rgba(127,127,127,.04)}
+.tbl{overflow-x:auto}
+.tag{display:inline-block;font-size:.8rem;border:1px solid var(--ln);border-radius:999px;padding:1px 9px;color:var(--mu);background:var(--bg)}
+.badge-new{display:inline-block;font-size:.76rem;padding:1px 8px;border-radius:999px;background:var(--a);color:#fff;margin-left:6px}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn-txt{color:var(--warn)}
+td input[type=text]{width:auto;min-width:75px}
+.comment-item{padding:10px 0;border-top:1px solid var(--ln)}.comment-item:first-child{border-top:0;padding-top:0}
+.top-btn{position:fixed;right:18px;bottom:18px;z-index:25;border-radius:999px;padding:8px 14px;margin:0;box-shadow:0 4px 12px rgba(0,0,0,.15)}
 :focus-visible{outline:3px solid var(--a);outline-offset:2px}
+"""
+
+UI_SCRIPT = """
+<script>
+(function(){
+  const saved = localStorage.getItem('portal_theme');
+  if (saved === 'dark' || saved === 'light') {
+    document.documentElement.setAttribute('data-theme', saved);
+  }
+  window.toggleTheme = function(){
+    const cur = document.documentElement.getAttribute('data-theme');
+    const isDarkSystem = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const next = (cur === 'dark' || (!cur && isDarkSystem)) ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('portal_theme', next);
+  };
+  window.filterTable = function(inputId, tableId){
+    const q = (document.getElementById(inputId)?.value || '').toLowerCase().trim();
+    const tbl = document.getElementById(tableId);
+    if (!tbl) return;
+    tbl.querySelectorAll('tbody tr').forEach(tr => {
+      tr.style.display = tr.textContent.toLowerCase().includes(q) ? '' : 'none';
+    });
+  };
+  window.toggleFullscreen = function(){
+    const el = document.getElementById('pv-frame') || document.getElementById('pv-img') || document.getElementById('pv-vid');
+    if (!el) return;
+    const target = el.requestFullscreen ? el : document.getElementById('pv-wrap');
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(()=>{});
+    } else if (target && target.requestFullscreen) {
+      target.requestFullscreen().catch(()=>{});
+    }
+  };
+  document.addEventListener('submit', function(ev){
+    const form = ev.target;
+    if (!form || form.dataset.noLock === '1') return;
+    const btn = form.querySelector('button[type="submit"], button:not([type])');
+    if (btn && !btn.dataset.locked) {
+      btn.dataset.locked = '1';
+      setTimeout(() => { btn.disabled = true; }, 10);
+    }
+  });
+})();
+</script>
 """
 
 
@@ -164,17 +266,27 @@ def csrf_field(u):
     return f'<input type="hidden" name="_csrf" value="{E(tok)}">'
 
 
-def page(title, body, u=None):
+def notice_banner(qs):
+    msg = (qs.get("msg", [""])[0] or "").strip()
+    if not msg:
+        return ""
+    return f'<div class="banner">{E(msg)}</div>'
+
+
+def page(title, body, u=None, qs=None):
     if u:
         who = (f'<div class="nav-links"><span>{E(u["name"])}</span>'
                f'<a href="/password">ប្តូរពាក្យសម្ងាត់</a>'
+               f'<button type="button" class="secondary sm" onclick="toggleTheme()">ពន្លឺ / ងងឹត</button>'
                f'<a href="/logout">ចាកចេញ</a></div>')
     else:
-        who = ""
+        who = '<div class="nav-links"><button type="button" class="secondary sm" onclick="toggleTheme()">ពន្លឺ / ងងឹត</button></div>'
+    bn = notice_banner(qs or {})
+    top_btn = '<button type="button" class="secondary top-btn" onclick="window.scrollTo({top:0,behavior:\'smooth\'})">&uarr; ទៅលើ</button>' if u else ""
     return (f'<!doctype html><html lang="km"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{E(title)}</title>'
             f'<style>{CSS}</style></head><body><header><a class="brand" href="/">ប្រព័ន្ធគ្រប់គ្រងថ្នាក់រៀន</a>{who}</header>'
-            f'<main>{body}</main></body></html>')
+            f'<main>{bn}{body}</main>{top_btn}{UI_SCRIPT}</body></html>')
 
 
 def login_page(msg=""):
@@ -250,7 +362,10 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
-    def go(self, url, extra=()):
+    def go(self, url, extra=(), msg=""):
+        if msg:
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}msg={quote(msg)}"
         self.send(303, "", extra=[("Location", url)] + list(extra))
 
     def err(self, u, msg, code=400):
@@ -285,7 +400,9 @@ class H(BaseHTTPRequestHandler):
 
     # ---------- GET ----------
     def do_GET(self):
-        p = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        p = parsed.path
+        qs = parse_qs(parsed.query)
         if p == "/login":
             return self.send(200, login_page())
         if p == "/logout":
@@ -297,20 +414,22 @@ class H(BaseHTTPRequestHandler):
         if not u:
             return self.go("/login")
         if p == "/":
-            return self.home(u)
+            return self.home(u, qs)
         if p == "/password":
-            return self.password_page(u)
+            return self.password_page(u, qs=qs)
         if p == "/students" and u["role"] == "teacher":
-            return self.students(u)
+            return self.students(u, qs)
+        if p == "/students/export.csv" and u["role"] == "teacher":
+            return self.export_students_csv(u)
         m = re.fullmatch(r"/class/(\d+)", p)
         if m:
-            return self.classpage(u, int(m[1]))
+            return self.classpage(u, int(m[1]), qs)
         m = re.fullmatch(r"/class/(\d+)/edit", p)
         if m and u["role"] == "teacher":
             return self.edit_class_page(u, int(m[1]))
         m = re.fullmatch(r"/item/(\d+)", p)
         if m:
-            return self.itempage(u, int(m[1]))
+            return self.itempage(u, int(m[1]), qs)
         m = re.fullmatch(r"/item/(\d+)/edit", p)
         if m and u["role"] == "teacher":
             return self.editpage(u, int(m[1]))
@@ -319,12 +438,11 @@ class H(BaseHTTPRequestHandler):
             return self.export_csv(u, int(m[1]))
         m = re.fullmatch(r"/file/(item|sub)/(\d+)", p)
         if m:
-            qs = parse_qs(urlparse(self.path).query)
             inline = qs.get("view", ["0"])[0] == "1"
             return self.sendfile(u, m[1], int(m[2]), inline=inline)
         self.err(u, "រកមិនឃើញទំព័រនេះទេ។", 404)
 
-    def password_page(self, u, msg="", ok=False):
+    def password_page(self, u, msg="", ok=False, qs=None):
         m = f'<p class="{"ok" if ok else "bad"}">{E(msg)}</p>' if msg else ""
         body = (f'<h1>ប្តូរពាក្យសម្ងាត់</h1>{m}'
                 f'<form class="box" method="post" action="/password" style="max-width:420px">'
@@ -333,9 +451,9 @@ class H(BaseHTTPRequestHandler):
                 f'<label>ពាក្យសម្ងាត់ថ្មី (យ៉ាងតិច ៦ តួអក្សរ)</label><input type="password" name="new_pw" required>'
                 f'<label>បញ្ជាក់ពាក្យសម្ងាត់ថ្មី</label><input type="password" name="confirm_pw" required>'
                 f'<button>រក្សាទុកពាក្យសម្ងាត់ថ្មី</button></form>')
-        self.send(200, page("ប្តូរពាក្យសម្ងាត់", body, u))
+        self.send(200, page("ប្តូរពាក្យសម្ងាត់", body, u, qs))
 
-    def home(self, u):
+    def home(self, u, qs):
         c = db()
         if u["role"] == "teacher":
             rows = c.execute("select c.*,(select count(*) from enroll e where e.class_id=c.id) n,"
@@ -363,7 +481,7 @@ class H(BaseHTTPRequestHandler):
                             f'<span>កិច្ចការត្រូវធ្វើ៖ {r["todo"]}</span></a>' for r in rows)
             body = '<h1>ថ្នាក់រៀនរបស់ខ្ញុំ</h1>' + (f'<div class="grid">{cards}</div>' if cards else '<p>អ្នកមិនទាន់មានថ្នាក់រៀនទេ។ សូមសួរគ្រូរបស់អ្នក។</p>')
         c.close()
-        self.send(200, page("ទំព័រដើម", body, u))
+        self.send(200, page("ទំព័រដើម", body, u, qs))
 
     def edit_class_page(self, u, cid):
         c = db()
@@ -377,7 +495,7 @@ class H(BaseHTTPRequestHandler):
                 f'<button>រក្សាទុក</button></form>')
         self.send(200, page("កែឈ្មោះថ្នាក់", body, u))
 
-    def students(self, u):
+    def students(self, u, qs):
         c = db()
         cls = c.execute("select * from classes order by name").fetchall()
         rows = c.execute(
@@ -411,42 +529,79 @@ class H(BaseHTTPRequestHandler):
             trs += f'<tr><td>{E(r["name"])}</td><td>{E(r["username"])}</td><td>{unenroll_html}</td><td>{del_btn}</td></tr>'
         body = ('<h1>គ្រប់គ្រងសិស្ស</h1>'
                 f'<form class="box" method="post" action="/students">{csrf_field(u)}'
-                '<b>បន្ថែមសិស្សថ្មី ឬកែឈ្មោះ/Reset ពាក្យសម្ងាត់/បញ្ចូលថ្នាក់ឱ្យសិស្សមានស្រាប់</b>'
+                '<b>បន្ថែមសិស្សម្នាក់ ឬកែឈ្មោះ/Reset ពាក្យសម្ងាត់/បញ្ចូលថ្នាក់ឱ្យសិស្សមានស្រាប់</b>'
                 '<label>ឈ្មោះពេញ</label><input type="text" name="name">'
                 '<label>ឈ្មោះអ្នកប្រើ (អក្សរ លេខ ចំណុច ឬ underscore)</label><input type="text" name="username" required>'
                 '<label>ពាក្យសម្ងាត់ (យ៉ាងតិច ៦ តួអក្សរ؛ ទុកទទេបើមិនចង់ប្តូរ)</label><input type="text" name="password">'
                 f'<label>ថ្នាក់រៀន</label>{boxes or "<span class=mu>សូមបង្កើតថ្នាក់រៀនជាមុនសិន។</span>"}<br>'
                 '<button>រក្សាទុកសិស្ស</button></form>'
-                f'<div class="tbl"><table><tr><th>ឈ្មោះ</th><th>ឈ្មោះអ្នកប្រើ</th><th>ថ្នាក់ដែលបានចុះឈ្មោះ</th><th>សកម្មភាព</th></tr>{trs}</table></div>')
-        self.send(200, page("គ្រប់គ្រងសិស្ស", body, u))
+                f'<form class="box" method="post" action="/students/bulk">{csrf_field(u)}'
+                '<b>បន្ថែមសិស្សជាក្រុម (មួយបន្ទាត់ម្នាក់៖ ឈ្មោះពេញ, ឈ្មោះអ្នកប្រើ, ពាក្យសម្ងាត់)</b>'
+                '<textarea name="bulk_lines" placeholder="សុខ ចាន់ណា, chantha01, Pass123!\nលី សានា, sana02, Pass123!"></textarea>'
+                f'<label>បញ្ចូលទៅថ្នាក់</label>{boxes or "<span class=mu>មិនមានថ្នាក់រៀន</span>"}<br>'
+                '<button>បញ្ចូលសិស្សជាក្រុម</button></form>'
+                '<div class="row" style="justify-content:space-between;margin:18px 0 8px">'
+                '<input type="text" id="stu-search" placeholder="ស្វែងរកតាមឈ្មោះ ឈ្មោះអ្នកប្រើ ឬថ្នាក់..." oninput="filterTable(\'stu-search\',\'stu-table\')">'
+                '<a href="/students/export.csv">ទាញយកបញ្ជីសិស្ស (CSV)</a></div>'
+                f'<div class="tbl"><table id="stu-table"><thead><tr><th>ឈ្មោះ</th><th>ឈ្មោះអ្នកប្រើ</th><th>ថ្នាក់ដែលបានចុះឈ្មោះ</th><th>សកម្មភាព</th></tr></thead><tbody>{trs}</tbody></table></div>')
+        self.send(200, page("គ្រប់គ្រងសិស្ស", body, u, qs))
 
-    def classpage(self, u, cid):
+    def classpage(self, u, cid, qs):
         c = db()
         if not member(c, u, cid):
             c.close(); return self.err(u, "រកមិនឃើញថ្នាក់រៀននេះទេ។", 404)
         cl = c.execute("select * from classes where id=?", (cid,)).fetchone()
-        items = c.execute("select i.*,s.id sid,s.late,s.score,(select count(*) from subs where item_id=i.id) nsub "
-                          "from items i left join subs s on s.item_id=i.id and s.student_id=? where i.class_id=? order by i.id desc",
-                          (u["id"], cid)).fetchall()
+        all_classes = c.execute("select * from classes order by name").fetchall()
+        items = c.execute(
+            "select i.*,s.id sid,s.late,s.score,(select count(*) from subs where item_id=i.id) nsub,"
+            "(select 1 from item_views v where v.item_id=i.id and v.student_id=?) viewed "
+            "from items i left join subs s on s.item_id=i.id and s.student_id=? where i.class_id=? order by i.id desc",
+            (u["id"], u["id"], cid)).fetchall()
         n = c.execute("select count(*) from enroll where class_id=?", (cid,)).fetchone()[0]
         T = u["role"] == "teacher"
         trs = ""
         for i in items:
             dl = ("កំណត់៖ " if i["kind"] == "homework" else "បិទ៖ ") + nice(i["due"]) if i["due"] else ""
-            last = f'ផ្ញើ {i["nsub"]} / {n} នាក់' if T and i["kind"] != "lesson" else (status(i, i["max_score"]) if i["kind"] != "lesson" else "")
+            lock_note = ' <span class="warn-txt">(បានបិទទទួល)</span>' if not i["submissions_open"] and i["kind"] != "lesson" else ""
+            last = (f'ផ្ញើ {i["nsub"]} / {n} នាក់{lock_note}' if T and i["kind"] != "lesson"
+                    else (status(i, i["max_score"]) + lock_note if i["kind"] != "lesson" else ""))
+            new_badge = '<span class="badge-new">ថ្មី</span>' if (not T and not i["viewed"]) else ""
             actions = ""
             if T:
+                toggle_lbl = "បិទផ្ញើ" if i["submissions_open"] else "បើកផ្ញើ"
                 actions = (f'<td><div class="row"><a href="/item/{i["id"]}/edit">កែប្រែ</a>'
+                           f'<form method="post" action="/item/{i["id"]}/copy" style="display:inline">'
+                           f'{csrf_field(u)}<button class="secondary sm">ចម្លង</button></form>'
+                           f'<form method="post" action="/item/{i["id"]}/toggle_open" style="display:inline">'
+                           f'{csrf_field(u)}<button class="secondary sm">{toggle_lbl}</button></form>'
                            f'<form method="post" action="/item/{i["id"]}/delete" style="display:inline" '
                            f'onsubmit="return confirm(\'លុបធាតុនេះចេញ?\');">'
                            f'{csrf_field(u)}<button class="danger sm">លុប</button></form></div></td>')
-            trs += (f'<tr><td><span class="tag">{KINDS[i["kind"]]}</span></td><td><a href="/item/{i["id"]}">{E(i["title"])}</a></td>'
+            trs += (f'<tr><td><span class="tag">{KINDS[i["kind"]]}</span></td>'
+                    f'<td><a href="/item/{i["id"]}">{E(i["title"])}</a>{new_badge}</td>'
                     f'<td>{dl}</td><td>{last}</td>{actions}</tr>')
         hdr_act = "<th>សកម្មភាព</th>" if T else ""
         body = f'<p><a href="/">&larr; ថ្នាក់ទាំងអស់</a></p><h1>{E(cl["name"])}</h1>'
-        body += (f'<div class="tbl"><table><tr><th>ប្រភេទ</th><th>ចំណងជើង</th><th>កាលបរិច្ឆេទ</th><th>ស្ថានភាព</th>{hdr_act}</tr>{trs}</table></div>'
+        body += ('<div class="row" style="margin-bottom:10px">'
+                 '<input type="text" id="item-search" placeholder="ស្វែងរកមេរៀន កិច្ចការ ឬប្រឡង..." oninput="filterTable(\'item-search\',\'item-table\')"></div>')
+        body += (f'<div class="tbl"><table id="item-table"><thead><tr><th>ប្រភេទ</th><th>ចំណងជើង</th><th>កាលបរិច្ឆេទ</th><th>ស្ថានភាព</th>{hdr_act}</tr></thead><tbody>{trs}</tbody></table></div>'
                  if trs else '<p>មិនទាន់មានការបង្ហោះអ្វីនៅឡើយទេ។</p>')
+
+        if not T:
+            gradable = [x for x in items if x["kind"] != "lesson"]
+            sum_trs = ""
+            for x in gradable:
+                sc_disp = fmt_score(x["score"], x["max_score"]) or '<span class="mu">មិនទាន់ដាក់ពិន្ទុ</span>'
+                st_disp = '<span class="bad">ផ្ញើយឺត</span>' if x["late"] else ('<span class="ok">បានផ្ញើ</span>' if x["sid"] else '<span class="mu">មិនទាន់ផ្ញើ</span>')
+                sum_trs += f'<tr><td><a href="/item/{x["id"]}">{E(x["title"])}</a></td><td>{st_disp}</td><td>{sc_disp}</td></tr>'
+            if sum_trs:
+                body += (f'<h2>សង្ខេបកិច្ចការ និងពិន្ទុរបស់ខ្ញុំ</h2>'
+                         f'<div class="tbl"><table><thead><tr><th>កិច្ចការ / ប្រឡង</th><th>ស្ថានភាព</th><th>ពិន្ទុ</th></tr></thead><tbody>{sum_trs}</tbody></table></div>')
+
         if T:
+            other_cls = "".join(
+                f'<label style="display:inline-block;margin-right:12px"><input type="checkbox" name="extra_c{k["id"]}"'
+                f'{" checked" if k["id"] == cid else ""}> {E(k["name"])}</label>' for k in all_classes)
             body += ('<h2>បង្ហោះមេរៀន / កិច្ចការ / ប្រឡងថ្មី</h2>'
                      f'<form class="box" method="post" enctype="multipart/form-data" action="/class/{cid}/item">{csrf_field(u)}'
                      '<label>ប្រភេទ</label><select name="kind"><option value="lesson">មេរៀន (Lesson)</option>'
@@ -457,11 +612,12 @@ class H(BaseHTTPRequestHandler):
                      '<label>ម៉ោងបើក (ជម្រើស សម្រាប់ប្រឡង ឬកំណត់ម៉ោងចេញ)</label><input type="datetime-local" name="opens">'
                      '<label>កាលបរិច្ឆេទកំណត់ផ្ញើ ឬបិទប្រឡង (ជម្រើស)</label><input type="datetime-local" name="due">'
                      '<label>ពិន្ទុអតិបរមា (ជម្រើស)</label><input type="text" name="max_score" style="width:140px">'
+                     f'<label>ថ្នាក់ដែលត្រូវបង្ហោះ</label>{other_cls}'
                      '<label style="display:flex;align-items:center;gap:8px;margin-top:10px">'
                      '<input type="checkbox" name="allow_resubmit" value="1"> អនុញ្ញាតឱ្យសិស្សផ្ញើឯកសារឡើងវិញបាន ទោះបីមានពិន្ទុ ឬមតិយោបល់ហើយក៏ដោយ</label>'
-                     '<br><button>បង្ហោះចូលថ្នាក់នេះ</button></form>')
+                     '<br><button>បង្ហោះចូលថ្នាក់ដែលបានជ្រើស</button></form>')
         c.close()
-        self.send(200, page(cl["name"], body, u))
+        self.send(200, page(cl["name"], body, u, qs))
 
     def editpage(self, u, iid):
         c = db()
@@ -472,10 +628,13 @@ class H(BaseHTTPRequestHandler):
         opts = "".join(f'<option value="{k}"{" selected" if i["kind"] == k else ""}>{v}</option>' for k, v in KINDS.items())
         cur_file = ""
         if i["file"]:
-            cur_file = (f'<p class="mu">ឯកសារបច្ចុប្បន្ន៖ {E(i["fname"])} (ទុកទទេដើម្បីរក្សាទុក)</p>'
+            sz = fmt_size(i["file"])
+            sz_txt = f" ({sz})" if sz else ""
+            cur_file = (f'<p class="mu">ឯកសារបច្ចុប្បន្ន៖ {E(i["fname"])}{E(sz_txt)} (ទុកទទេដើម្បីរក្សាទុក)</p>'
                         f'<label style="display:flex;align-items:center;gap:8px">'
                         f'<input type="checkbox" name="remove_file" value="1"> លុបឯកសារភ្ជាប់បច្ចុប្បន្នចេញ</label>')
         resub_chk = " checked" if i["allow_resubmit"] else ""
+        open_sub_chk = " checked" if i["submissions_open"] else ""
         body = (f'<p><a href="/class/{i["class_id"]}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p><h1>កែប្រែធាតុ</h1>'
                 f'<form class="box" method="post" enctype="multipart/form-data" action="/item/{iid}/edit">{csrf_field(u)}'
                 f'<label>ប្រភេទ</label><select name="kind">{opts}</select>'
@@ -486,42 +645,64 @@ class H(BaseHTTPRequestHandler):
                 f'<label>កាលបរិច្ឆេទកំណត់ផ្ញើ ឬបិទប្រឡង (ជម្រើស)</label><input type="datetime-local" name="due" value="{E(i["due"])}">'
                 f'<label>ពិន្ទុអតិបរមា (ជម្រើស)</label><input type="text" name="max_score" value="{E(i["max_score"])}" style="width:140px">'
                 f'<label style="display:flex;align-items:center;gap:8px;margin-top:10px">'
+                f'<input type="checkbox" name="submissions_open" value="1"{open_sub_chk}> បើកទទួលការផ្ញើកិច្ចការរបស់សិស្ស</label>'
+                f'<label style="display:flex;align-items:center;gap:8px;margin-top:8px">'
                 f'<input type="checkbox" name="allow_resubmit" value="1"{resub_chk}> អនុញ្ញាតឱ្យសិស្សផ្ញើឯកសារឡើងវិញបាន</label>'
                 f'<br><button>រក្សាទុកការកែប្រែ</button></form>')
         self.send(200, page("កែប្រែធាតុ", body, u))
 
-    def itempage(self, u, iid):
+    def itempage(self, u, iid, qs):
         c = db()
         i = c.execute("select * from items where id=?", (iid,)).fetchone()
         if not i or not member(c, u, i["class_id"]):
             c.close(); return self.err(u, "រកមិនឃើញទិន្នន័យនេះទេ។", 404)
         T = u["role"] == "teacher"
+        is_locked_by_time = (not T and i["opens"] and now() < i["opens"])
+        if not T and not is_locked_by_time:
+            c.execute("insert or ignore into item_views(item_id,student_id,viewed_at) values(?,?,?)", (iid, u["id"], now()))
+            c.commit()
+
+        other_classes = c.execute("select id,name from classes where id<>? order by name", (i["class_id"],)).fetchall()
         body = f'<p><a href="/class/{i["class_id"]}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p><h1>{E(i["title"])}</h1><p><span class="tag">{KINDS[i["kind"]]}</span></p>'
         if T:
+            toggle_lbl = "បិទការផ្ញើ" if i["submissions_open"] else "បើកការផ្ញើ"
+            copy_opts = "".join(f'<option value="{oc["id"]}">{E(oc["name"])}</option>' for oc in other_classes)
+            copy_form = (f'<form method="post" action="/item/{iid}/copy" class="row" style="display:inline-flex">'
+                         f'{csrf_field(u)}<select name="target_cid" style="width:auto">{copy_opts}</select>'
+                         f'<button class="secondary sm">ចម្លងទៅថ្នាក់នេះ</button></form>' if copy_opts else "")
             body += (f'<div class="row" style="margin-bottom:12px"><a href="/item/{iid}/edit">កែប្រែធាតុ</a>'
+                     f'<form method="post" action="/item/{iid}/toggle_open" style="display:inline">'
+                     f'{csrf_field(u)}<button class="secondary sm">{toggle_lbl}</button></form>'
+                     f'{copy_form}'
                      f'<form method="post" action="/item/{iid}/delete" style="display:inline" '
                      f'onsubmit="return confirm(\'លុបធាតុនេះចេញ?\');">'
                      f'{csrf_field(u)}<button class="danger sm">លុបធាតុ</button></form></div>')
-        if not T and i["opens"] and now() < i["opens"]:
+        if is_locked_by_time:
             c.close()
-            return self.send(200, page(i["title"], body + f'<p>មាតិកានេះនឹងបើកនៅថ្ងៃទី/ម៉ោង {nice(i["opens"])}។</p>', u))
+            return self.send(200, page(i["title"], body + f'<p>មាតិកានេះនឹងបើកនៅថ្ងៃទី/ម៉ោង {nice(i["opens"])}។</p>', u, qs))
         if i["info"]:
             body += f'<div class="box">{E(i["info"]).replace(chr(10), "<br>")}</div>'
         if i["file"]:
             ext = file_ext(i["fname"])
+            sz = fmt_size(i["file"])
+            sz_txt = f" ({E(sz)})" if sz else ""
             dl_url = f"/file/item/{iid}"
             vw_url = f"/file/item/{iid}?view=1"
             if ext in INLINE_EXTS:
-                body += f'<p><a href="{vw_url}" target="_blank" rel="noopener">បើកក្នុង Tab ថ្មី</a> &middot; <a href="{dl_url}">ទាញយក៖ {E(i["fname"])}</a></p>'
+                body += f'<p><a href="{vw_url}" target="_blank" rel="noopener">បើកក្នុង Tab ថ្មី</a> &middot; <a href="{dl_url}">ទាញយក៖ {E(i["fname"])}{sz_txt}</a></p>'
                 body += web_viewer_html(vw_url, i["fname"])
             else:
-                body += f'<p><a href="{dl_url}">ទាញយក៖ {E(i["fname"])}</a> <span class="mu">(មិនមាន Preview លើ Web សម្រាប់ .{E(ext)} ទេ؛ សូមទាញយកដើម្បីមើល)</span></p>'
+                body += f'<p><a href="{dl_url}">ទាញយក៖ {E(i["fname"])}{sz_txt}</a> <span class="mu">(មិនមាន Preview លើ Web សម្រាប់ .{E(ext)} ទេ؛ សូមទាញយកដើម្បីមើល)</span></p>'
         if i["opens"]:
             body += f'<p class="mu">ម៉ោងបើក៖ {nice(i["opens"])}</p>'
         if i["due"]:
             body += f'<p class="mu">{"កំណត់ផ្ញើ៖ " if i["kind"] == "homework" else "បិទប្រឡង៖ "} {nice(i["due"])}</p>'
         if i["max_score"]:
             body += f'<p class="mu">ពិន្ទុអតិបរមា៖ {E(i["max_score"])}</p>'
+        if not T and i["kind"] == "lesson":
+            body += (f'<form method="post" action="/item/{iid}/mark_read" style="margin-bottom:12px">'
+                     f'{csrf_field(u)}<button type="submit" class="secondary sm">&#10003; បានអានមេរៀនរួច</button></form>')
+
         if i["kind"] != "lesson":
             if T:
                 body += f'<p><a href="/item/{iid}/export.csv">ទាញយករបាយការណ៍ពិន្ទុ (CSV)</a></p>'
@@ -537,28 +718,33 @@ class H(BaseHTTPRequestHandler):
                              f'<button class="sm">រក្សាទុក</button></form>')
                         sub_dl = f"/file/sub/{r['sid']}"
                         sub_vw = f"/file/sub/{r['sid']}?view=1"
+                        sub_sz = fmt_size(c.execute("select file from subs where id=?", (r["sid"],)).fetchone()["file"])
+                        sub_sz_txt = f" ({E(sub_sz)})" if sub_sz else ""
                         vw_link = f' &middot; <a href="{sub_vw}" target="_blank" rel="noopener">មើល</a>' if file_ext(r["fname"]) in INLINE_EXTS else ""
-                        tx = (f'<a href="{sub_dl}">{E(r["fname"])}</a>{vw_link}<br>'
+                        tx = (f'<a href="{sub_dl}">{E(r["fname"])}</a>{sub_sz_txt}{vw_link}<br>'
                               f'<span class="mu">{nice(r["at"])}</span>{" <span class=bad>(យឺត)</span>" if r["late"] else ""}')
                     else:
                         g, tx = "", '<span class="mu">មិនទាន់ផ្ញើ</span>'
                     trs += f'<tr><td>{E(r["name"])}</td><td>{tx}</td><td>{g}</td></tr>'
-                body += f'<h2>ការផ្ញើកិច្ចការរបស់សិស្ស</h2><div class="tbl"><table><tr><th>សិស្ស</th><th>ឯកសារផ្ញើ</th><th>ដាក់ពិន្ទុ និងមតិយោបល់</th></tr>{trs}</table></div>'
+                body += f'<h2>ការផ្ញើកិច្ចការរបស់សិស្ស</h2><div class="tbl"><table><thead><tr><th>សិស្ស</th><th>ឯកសារផ្ញើ</th><th>ដាក់ពិន្ទុ និងមតិយោបល់</th></tr></thead><tbody>{trs}</tbody></table></div>'
             else:
                 s = c.execute("select * from subs where item_id=? and student_id=?", (iid, u["id"])).fetchone()
                 body += "<h2>កិច្ចការរបស់អ្នក</h2>"
                 if s:
                     sub_dl = f"/file/sub/{s['id']}"
                     sub_vw = f"/file/sub/{s['id']}?view=1"
+                    sub_sz = fmt_size(s["file"])
+                    sub_sz_txt = f" ({E(sub_sz)})" if sub_sz else ""
                     vw_link = f' &middot; <a href="{sub_vw}" target="_blank" rel="noopener">មើលលើ Web</a>' if file_ext(s["fname"]) in INLINE_EXTS else ""
-                    body += f'<div class="box">{status(s, i["max_score"])}<br>ឯកសារ៖ <a href="{sub_dl}">{E(s["fname"])}</a>{vw_link} <span class="mu">({nice(s["at"])})</span>'
+                    body += f'<div class="box">{status(s, i["max_score"])}<br>ឯកសារ៖ <a href="{sub_dl}">{E(s["fname"])}</a>{sub_sz_txt}{vw_link} <span class="mu">({nice(s["at"])})</span>'
                     if s["feedback"]:
                         body += f'<br>មតិយោបល់គ្រូ៖ {E(s["feedback"])}'
                     body += "</div>"
-                closed = i["due"] and now() > i["due"] and i["kind"] == "exam"
-                locked = s and (i["kind"] == "exam" or ((s["score"] or s["feedback"]) and not i["allow_resubmit"]))
-                if closed:
-                    body += '<p class="bad">ការប្រឡងនេះបានបិទហើយ។</p>'
+                closed_by_due = bool(i["due"] and now() > i["due"] and i["kind"] == "exam")
+                closed_by_manual = not bool(i["submissions_open"])
+                locked = bool(s and (i["kind"] == "exam" or ((s["score"] or s["feedback"]) and not i["allow_resubmit"])))
+                if closed_by_due or closed_by_manual:
+                    body += '<p class="bad">ការទទួលកិច្ចការ / ប្រឡងនេះត្រូវបានបិទហើយ។</p>'
                 elif locked:
                     body += '<p class="mu">កិច្ចការរបស់អ្នកមិនអាចកែប្រែបានទៀតទេ។</p>'
                 else:
@@ -566,8 +752,38 @@ class H(BaseHTTPRequestHandler):
                              f'<label>{"ជំនួសឯកសារថ្មី" if s else "ជ្រើសរើសឯកសារ"} ({", ".join(sorted(ALLOWED))}; ធំបំផុត {MAX_MB} MB)</label>'
                              f'<input type="file" name="file" required><br><button>ផ្ញើឯកសារ</button>'
                              f'{"<p class=mu>ការប្រឡងអាចផ្ញើបានតែម្តងគត់។</p>" if i["kind"] == "exam" else ""}</form>')
+
+        cmt_rows = c.execute(
+            "select cm.body,cm.at,us.name,us.role from comments cm join users us on us.id=cm.user_id "
+            "where cm.item_id=? order by cm.id asc", (iid,)).fetchall()
+        cmt_html = ""
+        for cm in cmt_rows:
+            role_tag = '<span class="tag" style="margin-left:6px">គ្រូបង្រៀន</span>' if cm["role"] == "teacher" else ""
+            cmt_html += (f'<div class="comment-item"><b>{E(cm["name"])}</b>{role_tag} '
+                         f'<span class="mu">({nice(cm["at"])})</span>'
+                         f'<div style="margin-top:4px">{E(cm["body"]).replace(chr(10), "<br>")}</div></div>')
+        body += (f'<h2>សំណួរ-ចម្លើយ និងមតិយោបល់</h2><div class="box">'
+                 f'{cmt_html or "<p class=mu>មិនទាន់មានសំណួរ ឬមតិយោបល់នៅឡើយទេ។</p>"}'
+                 f'<form method="post" action="/item/{iid}/comment" style="margin-top:12px">{csrf_field(u)}'
+                 f'<textarea name="body" placeholder="សរសេរសំណួរ ឬមតិយោបល់របស់អ្នក..." required></textarea>'
+                 f'<button type="submit">ផ្ញើមតិយោបល់</button></form></div>')
         c.close()
-        self.send(200, page(i["title"], body, u))
+        self.send(200, page(i["title"], body, u, qs))
+
+    def export_students_csv(self, u):
+        c = db()
+        rows = c.execute(
+            "select u.name,u.username,group_concat(c.name, ', ') cl from users u "
+            "left join enroll e on e.student_id=u.id left join classes c on c.id=e.class_id "
+            "where u.role='student' group by u.id order by u.name").fetchall()
+        c.close()
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["Student Name", "Username", "Enrolled Classes"])
+        for r in rows:
+            w.writerow([r["name"], r["username"], r["cl"] or ""])
+        out = "\ufeff" + buf.getvalue()
+        self.send(200, out, "text/csv; charset=utf-8", [("Content-Disposition", 'attachment; filename="students.csv"')])
 
     def export_csv(self, u, iid):
         c = db()
@@ -655,6 +871,7 @@ class H(BaseHTTPRequestHandler):
             if p == "/class/new" and T:
                 if f.get("name", "").strip():
                     c.execute("insert into classes(name) values(?)", (f["name"].strip(),)); c.commit()
+                    return self.go("/", msg="បានបង្កើតថ្នាក់រៀនថ្មីដោយជោគជ័យ។")
                 return self.go("/")
             m = re.fullmatch(r"/class/(\d+)/edit", p)
             if m and T:
@@ -664,7 +881,7 @@ class H(BaseHTTPRequestHandler):
                     return self.err(u, "សូមបញ្ចូលឈ្មោះថ្នាក់។")
                 c.execute("update classes set name=? where id=?", (nm, cid))
                 c.commit()
-                return self.go("/")
+                return self.go("/", msg="បានកែឈ្មោះថ្នាក់រៀនរួចរាល់។")
             m = re.fullmatch(r"/class/(\d+)/delete", p)
             if m and T:
                 cid = int(m[1])
@@ -673,7 +890,7 @@ class H(BaseHTTPRequestHandler):
                 c.execute("delete from enroll where class_id=?", (cid,))
                 c.execute("delete from classes where id=?", (cid,))
                 c.commit()
-                return self.go("/")
+                return self.go("/", msg="បានលុបថ្នាក់រៀនចេញរួចរាល់។")
             if p == "/students" and T:
                 un, nm, pw = f.get("username", "").strip().lower(), f.get("name", "").strip(), f.get("password", "")
                 if not re.fullmatch(r"[a-z0-9_.]{2,30}", un):
@@ -698,7 +915,32 @@ class H(BaseHTTPRequestHandler):
                     if re.fullmatch(r"c\d+", k):
                         c.execute("insert or ignore into enroll values(?,?)", (sid, int(k[1:])))
                 c.commit()
-                return self.go("/students")
+                return self.go("/students", msg="បានរក្សាទុកទិន្នន័យសិស្សដោយជោគជ័យ។")
+            if p == "/students/bulk" and T:
+                lines = [ln.strip() for ln in (f.get("bulk_lines", "") or "").splitlines() if ln.strip()]
+                selected_cids = [int(k[1:]) for k in f if re.fullmatch(r"c\d+", k)]
+                added_cnt = 0
+                for ln in lines:
+                    parts = [x.strip() for x in ln.split(",")]
+                    if len(parts) < 3:
+                        continue
+                    nm, un, pw = parts[0], parts[1].lower(), parts[2]
+                    if not nm or len(pw) < 6 or not re.fullmatch(r"[a-z0-9_.]{2,30}", un):
+                        continue
+                    ex = c.execute("select id,role from users where username=?", (un,)).fetchone()
+                    if ex:
+                        if ex["role"] == "student":
+                            sid = ex["id"]
+                        else:
+                            continue
+                    else:
+                        c.execute("insert into users(name,role,username,pw) values(?,?,?,?)", (nm, "student", un, hp(pw)))
+                        sid = c.execute("select id from users where username=?", (un,)).fetchone()[0]
+                        added_cnt += 1
+                    for cid in selected_cids:
+                        c.execute("insert or ignore into enroll values(?,?)", (sid, cid))
+                c.commit()
+                return self.go("/students", msg=f"បានដំណើរការបញ្ចូលសិស្សជាក្រុម (បន្ថែមគណនីថ្មី {added_cnt} នាក់)។")
             if p == "/students/unenroll" and T:
                 try:
                     sid = int(f.get("student_id", "0"))
@@ -707,7 +949,7 @@ class H(BaseHTTPRequestHandler):
                     return self.err(u, "ទិន្នន័យមិនត្រឹមត្រូវ។")
                 c.execute("delete from enroll where student_id=? and class_id=?", (sid, cid))
                 c.commit()
-                return self.go("/students")
+                return self.go("/students", msg="បានដកសិស្សចេញពីថ្នាក់រួចរាល់។")
             m = re.fullmatch(r"/students/(\d+)/delete", p)
             if m and T:
                 sid = int(m[1])
@@ -716,11 +958,13 @@ class H(BaseHTTPRequestHandler):
                 c.execute("delete from subs where student_id=?", (sid,))
                 c.execute("delete from enroll where student_id=?", (sid,))
                 c.execute("delete from sessions where user_id=?", (sid,))
+                c.execute("delete from item_views where student_id=?", (sid,))
                 c.execute("delete from users where id=? and role='student'", (sid,))
                 c.commit()
-                return self.go("/students")
+                return self.go("/students", msg="បានលុបគណនីសិស្សចេញរួចរាល់។")
             m = re.fullmatch(r"/class/(\d+)/item", p)
             if m and T:
+                base_cid = int(m[1])
                 if f.get("kind") not in KINDS or not f.get("title", "").strip():
                     return self.err(u, "សូមជ្រើសរើសប្រភេទ និងបញ្ចូលចំណងជើង។")
                 fn = fname = ""
@@ -730,11 +974,16 @@ class H(BaseHTTPRequestHandler):
                     if not fn:
                         return self.err(u, f"ប្រភេទឯកសារនេះមិនត្រូវបានអនុញ្ញាត ឬមានទំហំធំជាង {MAX_MB} MB។")
                 resub = 1 if f.get("allow_resubmit") == "1" else 0
-                c.execute("insert into items(class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit) values(?,?,?,?,?,?,?,?,?,?)",
-                          (int(m[1]), f["kind"], f["title"].strip(), f.get("info", ""), fn, fname,
-                           f.get("opens", ""), f.get("due", ""), f.get("max_score", "").strip(), resub))
+                target_cids = [int(k[8:]) for k in f if re.fullmatch(r"extra_c\d+", k)]
+                if base_cid not in target_cids:
+                    target_cids.insert(0, base_cid)
+                for idx, tcid in enumerate(target_cids):
+                    use_fn = fn if idx == 0 else copy_stored_file(fn)
+                    c.execute("insert into items(class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit,submissions_open) values(?,?,?,?,?,?,?,?,?,?,1)",
+                              (tcid, f["kind"], f["title"].strip(), f.get("info", ""), use_fn, fname if use_fn else "",
+                               f.get("opens", ""), f.get("due", ""), f.get("max_score", "").strip(), resub))
                 c.commit()
-                return self.go(f"/class/{m[1]}")
+                return self.go(f"/class/{base_cid}", msg=f"បានបង្ហោះទៅកាន់ថ្នាក់ចំនួន {len(target_cids)} ដោយជោគជ័យ។")
             m = re.fullmatch(r"/item/(\d+)/edit", p)
             if m and T:
                 iid = int(m[1])
@@ -755,11 +1004,41 @@ class H(BaseHTTPRequestHandler):
                     rm_file(fn)
                     fn, fname = new_fn, new_fname
                 resub = 1 if f.get("allow_resubmit") == "1" else 0
-                c.execute("update items set kind=?,title=?,info=?,file=?,fname=?,opens=?,due=?,max_score=?,allow_resubmit=? where id=?",
+                sub_open = 1 if f.get("submissions_open") == "1" else 0
+                c.execute("update items set kind=?,title=?,info=?,file=?,fname=?,opens=?,due=?,max_score=?,allow_resubmit=?,submissions_open=? where id=?",
                           (f["kind"], f["title"].strip(), f.get("info", ""), fn, fname,
-                           f.get("opens", ""), f.get("due", ""), f.get("max_score", "").strip(), resub, iid))
+                           f.get("opens", ""), f.get("due", ""), f.get("max_score", "").strip(), resub, sub_open, iid))
                 c.commit()
-                return self.go(f"/item/{iid}")
+                return self.go(f"/item/{iid}", msg="បានរក្សាទុកការកែប្រែធាតុរួចរាល់។")
+            m = re.fullmatch(r"/item/(\d+)/copy", p)
+            if m and T:
+                iid = int(m[1])
+                cur = c.execute("select * from items where id=?", (iid,)).fetchone()
+                if not cur:
+                    return self.err(u, "រកមិនឃើញទិន្នន័យនេះទេ។", 404)
+                try:
+                    tcid = int(f.get("target_cid", "0"))
+                except ValueError:
+                    return self.err(u, "ថ្នាក់គោលដៅមិនត្រឹមត្រូវ។")
+                if not c.execute("select 1 from classes where id=?", (tcid,)).fetchone():
+                    return self.err(u, "រកមិនឃើញថ្នាក់គោលដៅទេ។", 404)
+                copied_fn = copy_stored_file(cur["file"])
+                c.execute("insert into items(class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit,submissions_open) values(?,?,?,?,?,?,?,?,?,?,?)",
+                          (tcid, cur["kind"], cur["title"], cur["info"], copied_fn, cur["fname"] if copied_fn else "",
+                           cur["opens"], cur["due"], cur["max_score"], cur["allow_resubmit"], cur["submissions_open"]))
+                c.commit()
+                return self.go(f"/class/{tcid}", msg="បានចម្លងធាតុចូលថ្នាក់ថ្មីដោយជោគជ័យ។")
+            m = re.fullmatch(r"/item/(\d+)/toggle_open", p)
+            if m and T:
+                iid = int(m[1])
+                cur = c.execute("select id,submissions_open from items where id=?", (iid,)).fetchone()
+                if not cur:
+                    return self.err(u, "រកមិនឃើញទិន្នន័យនេះទេ។", 404)
+                nxt = 0 if cur["submissions_open"] else 1
+                c.execute("update items set submissions_open=? where id=?", (nxt, iid))
+                c.commit()
+                msg = "បានបើកការទទួលផ្ញើកិច្ចការវិញ។" if nxt else "បានបិទការទទួលផ្ញើកិច្ចការបណ្តោះអាសន្ន។"
+                return self.go(f"/item/{iid}", msg=msg)
             m = re.fullmatch(r"/item/(\d+)/delete", p)
             if m and T:
                 iid = int(m[1])
@@ -767,12 +1046,35 @@ class H(BaseHTTPRequestHandler):
                 if not cur:
                     return self.err(u, "រកមិនឃើញទិន្នន័យនេះទេ។", 404)
                 c.commit()
-                return self.go(f"/class/{cur['class_id']}")
+                return self.go(f"/class/{cur['class_id']}", msg="បានលុបធាតុចេញរួចរាល់។")
+            m = re.fullmatch(r"/item/(\d+)/mark_read", p)
+            if m and not T:
+                iid = int(m[1])
+                i = c.execute("select * from items where id=?", (iid,)).fetchone()
+                if not i or not member(c, u, i["class_id"]):
+                    return self.err(u, "រកមិនឃើញទិន្នន័យនេះទេ។", 404)
+                c.execute("insert or replace into item_views(item_id,student_id,viewed_at) values(?,?,?)", (iid, u["id"], now()))
+                c.commit()
+                return self.go(f"/item/{iid}", msg="បានសម្គាល់ថាមើលមេរៀនរួចរាល់។")
+            m = re.fullmatch(r"/item/(\d+)/comment", p)
+            if m:
+                iid = int(m[1])
+                i = c.execute("select * from items where id=?", (iid,)).fetchone()
+                if not i or not member(c, u, i["class_id"]):
+                    return self.err(u, "រកមិនឃើញទិន្នន័យនេះទេ។", 404)
+                txt = (f.get("body", "") or "").strip()
+                if not txt:
+                    return self.err(u, "សូមសរសេរមតិយោបល់ ឬសំណួរជាមុនសិន។")
+                c.execute("insert into comments(item_id,user_id,body,at) values(?,?,?,?)", (iid, u["id"], txt, now()))
+                c.commit()
+                return self.go(f"/item/{iid}", msg="បានផ្ញើមតិយោបល់ដោយជោគជ័យ។")
             m = re.fullmatch(r"/item/(\d+)/submit", p)
             if m and not T:
                 i = c.execute("select * from items where id=?", (int(m[1]),)).fetchone()
                 if not i or i["kind"] == "lesson" or not member(c, u, i["class_id"]):
                     return self.err(u, "រកមិនឃើញទិន្នន័យនេះទេ។", 404)
+                if not i["submissions_open"]:
+                    return self.err(u, "ការទទួលកិច្ចការនេះត្រូវបានបិទហើយ។")
                 t = now()
                 if i["opens"] and t < i["opens"]:
                     return self.err(u, "មិនទាន់ដល់ម៉ោងបើកទេ។")
@@ -793,7 +1095,7 @@ class H(BaseHTTPRequestHandler):
                 else:
                     c.execute("insert into subs(item_id,student_id,file,fname,at,late) values(?,?,?,?,?,?)", (i["id"], u["id"], fn, files["file"][0], t, late))
                 c.commit()
-                return self.go(f"/item/{i['id']}")
+                return self.go(f"/item/{i['id']}", msg="បានផ្ញើឯកសារកិច្ចការដោយជោគជ័យ។")
             m = re.fullmatch(r"/grade/(\d+)", p)
             if m and T:
                 s = c.execute("select item_id from subs where id=?", (int(m[1]),)).fetchone()
@@ -801,7 +1103,7 @@ class H(BaseHTTPRequestHandler):
                     return self.err(u, "រកមិនឃើញទិន្នន័យនេះទេ។", 404)
                 c.execute("update subs set score=?,feedback=? where id=?", (f.get("score", "").strip(), f.get("feedback", "").strip(), int(m[1])))
                 c.commit()
-                return self.go(f"/item/{s['item_id']}")
+                return self.go(f"/item/{s['item_id']}", msg="បានរក្សាទុកពិន្ទុ និងមតិយោបល់រួចរាល់។")
             self.err(u, "មិនត្រូវបានអនុញ្ញាតទេ។", 403)
         finally:
             c.close()
