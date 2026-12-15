@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Student portal. Run: python3 app.py [port]   (Python 3.8+, nothing to install)"""
-import os, re, sys, csv, io, json, base64, time, hmac, uuid, html, sqlite3, secrets, hashlib
+import os, re, sys, csv, io, json, base64, time, hmac, uuid, html, sqlite3, secrets, hashlib, zipfile
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -15,6 +15,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 DB = os.path.join(DATA_DIR, "portal.db")
 UP = os.path.join(DATA_DIR, "uploads")
 MAX_MB = 25
+MAX_COMMENT = 4000
 ALLOWED = {"pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "jpg", "jpeg", "png", "txt", "mp4"}
 KINDS = {"lesson": "មេរៀន", "homework": "កិច្ចការផ្ទះ", "exam": "ប្រឡង"}
 INLINE_EXTS = {"pdf", "jpg", "jpeg", "png", "txt", "mp4"}
@@ -28,6 +29,7 @@ MIME_TYPES = {
 }
 os.makedirs(UP, exist_ok=True)
 FAILED_LOGINS = {}
+HTTPS_MODE = os.environ.get("PORTAL_HTTPS") == "1"
 
 
 def get_tz():
@@ -54,12 +56,29 @@ def to_int(val, default=None):
         return default
 
 
+def tok_hash(tok):
+    return hashlib.sha256(tok.encode()).hexdigest()
+
+
+def csv_safe(v):
+    s = "" if v is None else str(v)
+    return "'" + s if s[:1] in "=+-@" else s
+
+
+def valid_dt(s):
+    return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", s or ""))
+
+
 def safe_external_url(u):
     s = (u or "").strip()
     if not s:
         return ""
     low = s.lower()
-    if low.startswith("https://") or low.startswith("http://"):
+    if low.startswith("https://"):
+        return s
+    if low.startswith("http://"):
+        if HTTPS_MODE:
+            return ""
         return s
     return ""
 
@@ -95,16 +114,35 @@ def fmt_size(fn):
 def db():
     c = sqlite3.connect(DB)
     c.row_factory = sqlite3.Row
+    c.execute("pragma journal_mode=WAL")
+    c.execute("pragma synchronous=NORMAL")
+    c.execute("pragma busy_timeout=5000")
     return c
 
 
-def hp(p, salt=None):
-    salt = salt or secrets.token_hex(8)
-    return salt + "$" + hashlib.pbkdf2_hmac("sha256", p.encode(), salt.encode(), 100000).hex()
+def hp(p, salt=None, iters=200000):
+    salt = salt or secrets.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", p.encode(), salt.encode(), iters).hex()
+    return f"{iters}${salt}${h}"
 
 
 def chk(p, h):
-    return hmac.compare_digest(hp(p, h.split("$")[0]), h)
+    if not h:
+        return False
+    parts = h.split("$")
+    if len(parts) == 3:
+        try:
+            iters = int(parts[0])
+        except ValueError:
+            return False
+        salt = parts[1]
+        return hmac.compare_digest(hp(p, salt, iters), h)
+    elif len(parts) == 2:
+        # legacy format: salt$hash (100000 iters, 8-byte salt)
+        salt = parts[0]
+        return hmac.compare_digest(
+            salt + "$" + hashlib.pbkdf2_hmac("sha256", p.encode(), salt.encode(), 100000).hex(), h)
+    return False
 
 
 def ensure_col(c, table, col, col_def):
@@ -129,7 +167,7 @@ create table if not exists classes(id integer primary key,name text);
 create table if not exists enroll(student_id int,class_id int,primary key(student_id,class_id));
 create table if not exists items(id integer primary key,class_id int,kind text,title text,info text,file text,fname text,opens text,due text,max_score text,allow_resubmit int default 0,submissions_open int default 1,link_url text default '');
 create table if not exists subs(id integer primary key,item_id int,student_id int,file text,fname text,at text,late int,score text,feedback text,unique(item_id,student_id));
-create table if not exists sessions(tok text primary key,user_id int,csrf text);
+create table if not exists sessions(tok text primary key,user_id int,csrf text,last_used text default '');
 create table if not exists item_views(item_id int,student_id int,viewed_at text,primary key(item_id,student_id));
 create table if not exists comments(id integer primary key,item_id int,user_id int,body text,at text);
 create table if not exists activity_log(id integer primary key,user_id int,action text,detail text,at text);
@@ -138,10 +176,25 @@ create table if not exists activity_log(id integer primary key,user_id int,actio
     ensure_col(c, "items", "submissions_open", "int default 1")
     ensure_col(c, "items", "link_url", "text default ''")
     ensure_col(c, "sessions", "csrf", "text default ''")
+    ensure_col(c, "sessions", "last_used", "text default ''")
+    # prune sessions idle > 30 days
+    try:
+        cutoff = (datetime.now(TZ) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M")
+        c.execute("delete from sessions where last_used<>'' and last_used<?", (cutoff,))
+    except Exception:
+        pass
     if not c.execute("select 1 from users").fetchone():
-        pw = (os.environ.get("TEACHER_INIT_PW") or "").strip() or secrets.token_urlsafe(10)
+        pw = (os.environ.get("TEACHER_INIT_PW") or "").strip()
+        if not pw:
+            pw = secrets.token_urlsafe(10)
+            print("\n" + "=" * 70, file=sys.stderr, flush=True)
+            print("FIRST RUN: Teacher account created.", file=sys.stderr, flush=True)
+            print("  Username: teacher", file=sys.stderr, flush=True)
+            print(f"  Password: {pw}", file=sys.stderr, flush=True)
+            print("  SAVE THIS NOW — it will not be shown again.", file=sys.stderr, flush=True)
+            print("  To set your own: TEACHER_INIT_PW=yourpass python3 app.py", file=sys.stderr, flush=True)
+            print("=" * 70 + "\n", file=sys.stderr, flush=True)
         c.execute("insert into users(name,role,username,pw) values('គ្រូបង្រៀន','teacher','teacher',?)", (hp(pw),))
-        print("\nFirst run. Teacher login ->  username: teacher   password:", pw, "\n", flush=True)
     c.commit()
     c.close()
 
@@ -266,19 +319,18 @@ td input[type=text]{width:auto;min-width:75px}
 :focus-visible{outline:3px solid var(--a);outline-offset:2px}
 """
 
-UI_SCRIPT = """
-<script>
+THEME_BOOTSTRAP = ("<script>try{const t=localStorage.getItem('portal_theme');"
+                   "if(t==='dark'||t==='light')document.documentElement.setAttribute('data-theme',t)}"
+                   "catch(e){}</script>")
+
+UI_JS = """
 (function(){
-  const saved = localStorage.getItem('portal_theme');
-  if (saved === 'dark' || saved === 'light') {
-    document.documentElement.setAttribute('data-theme', saved);
-  }
   window.toggleTheme = function(){
     const cur = document.documentElement.getAttribute('data-theme');
     const isDarkSystem = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
     const next = (cur === 'dark' || (!cur && isDarkSystem)) ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', next);
-    localStorage.setItem('portal_theme', next);
+    try { localStorage.setItem('portal_theme', next); } catch(e) {}
   };
   window.filterTable = function(inputId, tableId){
     const q = (document.getElementById(inputId)?.value || '').toLowerCase().trim();
@@ -320,7 +372,6 @@ UI_SCRIPT = """
     }
   });
 })();
-</script>
 """
 
 
@@ -352,8 +403,10 @@ def page(title, body, u=None, qs=None):
     top_btn = '<button type="button" class="secondary top-btn" onclick="window.scrollTo({top:0,behavior:\'smooth\'})">&uarr; ទៅលើ</button>' if u else ""
     return (f'<!doctype html><html lang="km"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{E(title)}</title>'
-            f'<style>{CSS}</style></head><body><header><a class="brand" href="/">ប្រព័ន្ធគ្រប់គ្រងថ្នាក់រៀន</a>{who}</header>'
-            f'<main>{bn}{body}</main>{top_btn}{UI_SCRIPT}</body></html>')
+            f'<link rel="stylesheet" href="/static/app.css">{THEME_BOOTSTRAP}</head><body>'
+            f'<header><a class="brand" href="/">ប្រព័ន្ធគ្រប់គ្រងថ្នាក់រៀន</a>{who}</header>'
+            f'<main>{bn}{body}</main>{top_btn}'
+            f'<script src="/static/app.js"></script></body></html>')
 
 
 def login_page(msg=""):
@@ -391,6 +444,8 @@ def status(s, max_score=""):
 
 
 class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *a):
         pass
 
@@ -399,18 +454,24 @@ class H(BaseHTTPRequestHandler):
         if "t" not in ck:
             return None
         tok = ck["t"].value
+        th = tok_hash(tok)
         c = db()
-        r = c.execute("select u.*,s.csrf from sessions s join users u on u.id=s.user_id where s.tok=?", (tok,)).fetchone()
-        if r and not r["csrf"]:
-            new_csrf = secrets.token_urlsafe(16)
-            c.execute("update sessions set csrf=? where tok=?", (new_csrf, tok))
-            c.commit()
-            r = c.execute("select u.*,s.csrf from sessions s join users u on u.id=s.user_id where s.tok=?", (tok,)).fetchone()
-        c.close()
+        r = c.execute("select u.*,s.csrf,s.last_used from sessions s join users u on u.id=s.user_id where s.tok=?", (th,)).fetchone()
         if not r:
+            c.close()
             return None
+        cur_hour = now()[:13]
+        if (r["last_used"] or "")[:13] != cur_hour:
+            c.execute("update sessions set last_used=? where tok=?", (now(), th))
+            c.commit()
+        if not r["csrf"]:
+            new_csrf = secrets.token_urlsafe(16)
+            c.execute("update sessions set csrf=? where tok=?", (new_csrf, th))
+            c.commit()
+            r = c.execute("select u.*,s.csrf from sessions s join users u on u.id=s.user_id where s.tok=?", (th,)).fetchone()
+        c.close()
         d = dict(r)
-        d["_tok"] = tok
+        d["_tok"] = th
         d["_csrf"] = r["csrf"] or ""
         return d
 
@@ -424,6 +485,19 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if ctype.startswith("text/html"):
+            self.send_header("Content-Security-Policy",
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; media-src 'self'; "
+                "frame-src 'self' https://www.youtube.com; "
+                "frame-ancestors 'self'; base-uri 'self'; form-action 'self'")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         for k, v in extra:
             self.send_header(k, v)
         self.end_headers()
@@ -472,12 +546,19 @@ class H(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         p = parsed.path
         qs = parse_qs(parsed.query)
+        # static assets (no auth)
+        if p == "/static/app.css":
+            return self.send(200, CSS, "text/css; charset=utf-8",
+                             [("Cache-Control", "public, max-age=86400")])
+        if p == "/static/app.js":
+            return self.send(200, UI_JS, "application/javascript; charset=utf-8",
+                             [("Cache-Control", "public, max-age=86400")])
         if p == "/login":
             return self.send(200, login_page())
         if p == "/logout":
             ck = SimpleCookie(self.headers.get("Cookie", ""))
             if "t" in ck:
-                c = db(); c.execute("delete from sessions where tok=?", (ck["t"].value,)); c.commit(); c.close()
+                c = db(); c.execute("delete from sessions where tok=?", (tok_hash(ck["t"].value),)); c.commit(); c.close()
             return self.go("/login", [("Set-Cookie", "t=; Max-Age=0; Path=/")])
         u = self.user()
         if not u:
@@ -492,8 +573,8 @@ class H(BaseHTTPRequestHandler):
             return self.export_students_csv(u)
         if p == "/backup" and u["role"] == "teacher":
             return self.backup_page(u, qs)
-        if p == "/backup/download.json" and u["role"] == "teacher":
-            return self.download_backup_json(u)
+        if p == "/backup/download.zip" and u["role"] == "teacher":
+            return self.download_backup_zip(u)
         if p == "/logs" and u["role"] == "teacher":
             return self.logs_page(u, qs)
         m = re.fullmatch(r"/class/(\d+)", p)
@@ -523,7 +604,7 @@ class H(BaseHTTPRequestHandler):
                 f'<form class="box" method="post" action="/password" style="max-width:420px">'
                 f'{csrf_field(u)}'
                 f'<label>ពាក្យសម្ងាត់បច្ចុប្បន្ន</label><input type="password" name="current_pw" required>'
-                f'<label>ពាក្យសម្ងាត់ថ្មី (យ៉ាងតិច ៦ តួអក្សរ)</label><input type="password" name="new_pw" required>'
+                f'<label>ពាក្យសម្ងាត់ថ្មី (យ៉ាងតិច ៨ តួអក្សរ)</label><input type="password" name="new_pw" required>'
                 f'<label>បញ្ជាក់ពាក្យសម្ងាត់ថ្មី</label><input type="password" name="confirm_pw" required>'
                 f'<button>រក្សាទុកពាក្យសម្ងាត់ថ្មី</button></form>')
         self.send(200, page("ប្តូរពាក្យសម្ងាត់", body, u, qs))
@@ -619,7 +700,7 @@ class H(BaseHTTPRequestHandler):
                             f'{csrf_field(u)}'
                             f'<input type="hidden" name="student_id" value="{r["id"]}">'
                             f'<input type="hidden" name="class_id" value="{E(cid_s)}">'
-                            f'<button type="submit" title="ដកចេញពីថ្នាក់" style="background:none;color:var(--bad);padding:0 2px;margin:0;font-size:.85rem">&times;</button>'
+                            f'<button type="submit" aria-label="ដកសិស្សចេញពីថ្នាក់" title="ដកចេញពីថ្នាក់" style="background:none;color:var(--bad);padding:0 2px;margin:0;font-size:.85rem">&times;</button>'
                             f'</form></span>'
                         )
                 unenroll_html = "".join(parts)
@@ -632,7 +713,7 @@ class H(BaseHTTPRequestHandler):
                 '<b>បន្ថែមសិស្សម្នាក់ ឬកែឈ្មោះ/Reset ពាក្យសម្ងាត់/បញ្ចូលថ្នាក់ឱ្យសិស្សមានស្រាប់</b>'
                 '<label>ឈ្មោះពេញ</label><input type="text" name="name">'
                 '<label>ឈ្មោះអ្នកប្រើ (អក្សរ លេខ ចំណុច ឬ underscore)</label><input type="text" name="username" required>'
-                '<label>ពាក្យសម្ងាត់ (យ៉ាងតិច ៦ តួអក្សរ؛ ទុកទទេបើមិនចង់ប្តូរ)</label><input type="text" name="password">'
+                '<label>ពាក្យសម្ងាត់ (យ៉ាងតិច ៨ តួអក្សរ؛ ទុកទទេបើមិនចង់ប្តូរ)</label><input type="text" name="password">'
                 f'<label>ថ្នាក់រៀន</label>{boxes or "<span class=mu>សូមបង្កើតថ្នាក់រៀនជាមុនសិន។</span>"}<br>'
                 '<button>រក្សាទុកសិស្ស</button></form>'
                 f'<form class="box" method="post" action="/students/bulk">{csrf_field(u)}'
@@ -669,11 +750,14 @@ class H(BaseHTTPRequestHandler):
             actions = ""
             if T:
                 toggle_lbl = "បិទផ្ញើ" if i["submissions_open"] else "បើកផ្ញើ"
+                toggle_form = ""
+                if i["kind"] != "lesson":
+                    toggle_form = (f'<form method="post" action="/item/{i["id"]}/toggle_open" style="display:inline">'
+                                   f'{csrf_field(u)}<button class="secondary sm">{toggle_lbl}</button></form>')
                 actions = (f'<td><div class="row"><a href="/item/{i["id"]}/edit">កែប្រែ</a>'
                            f'<form method="post" action="/item/{i["id"]}/copy" style="display:inline">'
                            f'{csrf_field(u)}<button class="secondary sm">ចម្លង</button></form>'
-                           f'<form method="post" action="/item/{i["id"]}/toggle_open" style="display:inline">'
-                           f'{csrf_field(u)}<button class="secondary sm">{toggle_lbl}</button></form>'
+                           f'{toggle_form}'
                            f'<form method="post" action="/item/{i["id"]}/delete" style="display:inline" '
                            f'onsubmit="return confirm(\'លុបធាតុនេះចេញ?\');">'
                            f'{csrf_field(u)}<button class="danger sm">លុប</button></form></div></td>')
@@ -684,7 +768,7 @@ class H(BaseHTTPRequestHandler):
         body = f'<p><a href="/">&larr; ថ្នាក់ទាំងអស់</a></p><h1>{E(cl["name"])}</h1>'
         body += ('<div class="row" style="margin-bottom:10px">'
                  '<input type="text" id="item-search" placeholder="ស្វែងរកមេរៀន កិច្ចការ ឬប្រឡង..." oninput="filterTable(\'item-search\',\'item-table\')"></div>')
-        body += (f'<div class="tbl"><table id="item-table"><thead><tr><th>ប្រភេទ</th><th>ចំណងជើង</th><th>កាលបរិច្ឆេទ</th><th>ស្ថានភាព</th>{hdr_act}</tr></thead><tbody>{trs}</table></div>'
+        body += (f'<div class="tbl"><table id="item-table"><thead><tr><th>ប្រភេទ</th><th>ចំណងជើង</th><th>កាលបរិច្ឆេទ</th><th>ស្ថានភាព</th>{hdr_act}</tr></thead><tbody>{trs}</tbody></table></div>'
                  if trs else '<p>មិនទាន់មានការបង្ហោះអ្វីនៅឡើយទេ។</p>')
 
         if not T:
@@ -785,14 +869,16 @@ class H(BaseHTTPRequestHandler):
         body = f'<p><a href="/class/{i["class_id"]}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p><h1>{E(i["title"])}</h1><p><span class="tag">{KINDS[i["kind"]]}</span></p>'
         if T:
             toggle_lbl = "បិទការផ្ញើ" if i["submissions_open"] else "បើកការផ្ញើ"
+            toggle_html = ""
+            if i["kind"] != "lesson":
+                toggle_html = (f'<form method="post" action="/item/{iid}/toggle_open" style="display:inline">'
+                               f'{csrf_field(u)}<button class="secondary sm">{toggle_lbl}</button></form>')
             copy_opts = "".join(f'<option value="{oc["id"]}">{E(oc["name"])}</option>' for oc in other_classes)
             copy_form = (f'<form method="post" action="/item/{iid}/copy" class="row" style="display:inline-flex">'
                          f'{csrf_field(u)}<select name="target_cid" style="width:auto">{copy_opts}</select>'
                          f'<button class="secondary sm">ចម្លងទៅថ្នាក់នេះ</button></form>' if copy_opts else "")
             body += (f'<div class="row" style="margin-bottom:12px"><a href="/item/{iid}/edit">កែប្រែធាតុ</a>'
-                     f'<form method="post" action="/item/{iid}/toggle_open" style="display:inline">'
-                     f'{csrf_field(u)}<button class="secondary sm">{toggle_lbl}</button></form>'
-                     f'{copy_form}'
+                     f'{toggle_html}{copy_form}'
                      f'<form method="post" action="/item/{iid}/delete" style="display:inline" '
                      f'onsubmit="return confirm(\'លុបធាតុនេះចេញ?\');">'
                      f'{csrf_field(u)}<button class="danger sm">លុបធាតុ</button></form></div>')
@@ -907,36 +993,34 @@ class H(BaseHTTPRequestHandler):
     def backup_page(self, u, qs):
         body = (
             '<h1>Backup និង Restore ទិន្នន័យ</h1>'
-            '<p class="mu">ទាញយកឯកសារ Backup (.json) ដែលរួមមានទិន្នន័យ Database និងឯកសារក្នុង uploads/ ឬ Restore ត្រឡប់មកវិញ។</p>'
+            '<p class="mu">ទាញយកឯកសារ Backup (.zip) ដែលរួមមានទិន្នន័យ Database និងឯកសារក្នុង uploads/ ឬ Restore ត្រឡប់មកវិញ។</p>'
             '<div class="box"><b>ទាញយកឯកសារ Backup</b><br>'
-            '<a href="/backup/download.json" style="display:inline-block;margin-top:10px">ទាញយក portal_backup.json</a></div>'
+            '<a href="/backup/download.zip" style="display:inline-block;margin-top:10px">ទាញយក portal_backup.zip</a></div>'
             f'<form class="box" method="post" enctype="multipart/form-data" action="/backup/restore" '
-            f'onsubmit="return confirm(\'Restore នឹងជំនួសទិន្នន័យបច្ចុប្បន្ន។ បន្តឬ?\');">{csrf_field(u)}'
-            '<b>Restore ពីឯកសារ Backup (.json)</b>'
-            '<label>ជ្រើសរើសឯកសារ .json</label><input type="file" name="backup_file" accept=".json,application/json" required><br>'
+            f'onsubmit="return confirm(\'Restore នឹងជំនួសទិន្នន័យបច្ចុប្បន្ន ហើយអ្នកនឹងត្រូវចូលម្តងទៀត។ បន្តឬ?\');">{csrf_field(u)}'
+            '<b>Restore ពីឯកសារ Backup (.zip ឬ .json)</b>'
+            '<label>ជ្រើសរើសឯកសារ</label><input type="file" name="backup_file" accept=".zip,.json,application/zip,application/json" required><br>'
             '<button type="submit" class="warn">Restore ទិន្នន័យ</button></form>'
         )
         self.send(200, page("Backup & Restore", body, u, qs))
 
-    def download_backup_json(self, u):
+    def download_backup_zip(self, u):
         c = db()
         tables = {}
         for t in ("users", "classes", "enroll", "items", "subs", "comments", "activity_log"):
             tables[t] = [dict(r) for r in c.execute(f"select * from {t}").fetchall()]
         c.close()
-        up_files = {}
-        if os.path.isdir(UP):
-            for fn in os.listdir(UP):
-                fp = os.path.join(UP, fn)
-                if os.path.isfile(fp):
-                    try:
-                        with open(fp, "rb") as fh:
-                            up_files[fn] = base64.b64encode(fh.read()).decode("ascii")
-                    except OSError:
-                        pass
-        payload = json.dumps({"exported_at": now(), "tables": tables, "uploads": up_files}, ensure_ascii=False).encode("utf-8")
-        self.send(200, payload, "application/json; charset=utf-8",
-                  [("Content-Disposition", 'attachment; filename="portal_backup.json"')])
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("data.json", json.dumps({"exported_at": now(), "tables": tables}, ensure_ascii=False))
+            if os.path.isdir(UP):
+                for fn in os.listdir(UP):
+                    fp = os.path.join(UP, fn)
+                    if os.path.isfile(fp):
+                        zf.write(fp, f"uploads/{fn}")
+        ts = now().replace(":", "").replace("-", "")
+        self.send(200, buf.getvalue(), "application/zip",
+                  [("Content-Disposition", f'attachment; filename="portal_backup_{ts}.zip"')])
 
     def logs_page(self, u, qs):
         c = db()
@@ -963,7 +1047,7 @@ class H(BaseHTTPRequestHandler):
         w = csv.writer(buf)
         w.writerow(["Student Name", "Username", "Enrolled Classes"])
         for r in rows:
-            w.writerow([r["name"], r["username"], r["cl"] or ""])
+            w.writerow([csv_safe(r["name"]), csv_safe(r["username"]), csv_safe(r["cl"] or "")])
         out = "\ufeff" + buf.getvalue()
         self.send(200, out, "text/csv; charset=utf-8", [("Content-Disposition", 'attachment; filename="students.csv"')])
 
@@ -980,8 +1064,8 @@ class H(BaseHTTPRequestHandler):
         w.writerow(["Student Name", "Username", "Status", "Submitted At", "Late", "Score", "Max Score", "Feedback", "File"])
         for r in rows:
             st = "Submitted" if r["at"] else "Not submitted"
-            w.writerow([r["name"], r["username"], st, r["at"] or "", "Yes" if r["late"] else "No",
-                        r["score"] or "", i["max_score"] or "", r["feedback"] or "", r["fname"] or ""])
+            w.writerow([csv_safe(r["name"]), csv_safe(r["username"]), st, r["at"] or "", "Yes" if r["late"] else "No",
+                        csv_safe(r["score"] or ""), csv_safe(i["max_score"] or ""), csv_safe(r["feedback"] or ""), csv_safe(r["fname"] or "")])
         out = "\ufeff" + buf.getvalue()
         safe_fn = re.sub(r"[^A-Za-z0-9._-]+", "_", i["title"] or f"item_{iid}") + ".csv"
         self.send(200, out, "text/csv; charset=utf-8", [("Content-Disposition", f'attachment; filename="{safe_fn}"')])
@@ -1026,12 +1110,16 @@ class H(BaseHTTPRequestHandler):
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Disposition", f"{disp}; filename*=UTF-8''" + quote(r["fname"]))
                 self.send_header("X-Content-Type-Options", "nosniff")
+                if inline and ext == "pdf":
+                    self.send_header("Content-Security-Policy", "sandbox")
                 self.end_headers()
                 self.wfile.write(chunk)
                 return
         with open(fp, "rb") as fh:
             data = fh.read()
         extra = [("Content-Disposition", f"{disp}; filename*=UTF-8''" + quote(r["fname"])), ("Accept-Ranges", "bytes")]
+        if inline and ext == "pdf":
+            extra.append(("Content-Security-Policy", "sandbox"))
         self.send(200, data, ctype, extra)
 
     # ---------- POST ----------
@@ -1044,25 +1132,34 @@ class H(BaseHTTPRequestHandler):
         f, files = r
         if p == "/login":
             un_key = f.get("username", "").strip().lower()
+            ip = self.client_address[0] if self.client_address else "?"
+            key = f"{ip}|{un_key}"
             now_ts = time.time()
-            rec = FAILED_LOGINS.get(un_key)
+            rec = FAILED_LOGINS.get(key)
             if rec and rec[0] >= 5 and now_ts < rec[1]:
                 wait_s = int(rec[1] - now_ts) + 1
                 return self.send(200, login_page(f"ព្យាយាមចូលខុសច្រើនដងពេក។ សូមរង់ចាំ {wait_s} វិនាទី។"))
             c = db()
             row = c.execute("select * from users where username=?", (un_key,)).fetchone()
             if row and chk(f.get("password", ""), row["pw"]):
-                FAILED_LOGINS.pop(un_key, None)
+                FAILED_LOGINS.pop(key, None)
+                # migrate old hash format to new format
+                if row["pw"].count("$") == 1:
+                    c.execute("update users set pw=? where id=?", (hp(f.get("password", "")), row["id"]))
                 tok = secrets.token_urlsafe(24)
+                tok_h = tok_hash(tok)
                 csrf_tok = secrets.token_urlsafe(16)
-                c.execute("insert into sessions(tok,user_id,csrf) values(?,?,?)", (tok, row["id"], csrf_tok))
+                c.execute("insert into sessions(tok,user_id,csrf,last_used) values(?,?,?,?)",
+                          (tok_h, row["id"], csrf_tok, now()))
                 log_act(c, row["id"], "ចូលប្រើប្រាស់", f"username={un_key}")
                 c.commit(); c.close()
-                return self.go("/", [("Set-Cookie", f"t={tok}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000")])
+                secure = "; Secure" if HTTPS_MODE else ""
+                return self.go("/", [("Set-Cookie", f"t={tok}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000{secure}")])
             cnt = (rec[0] + 1) if rec else 1
             lock_until = now_ts + 30 if cnt >= 5 else 0
-            FAILED_LOGINS[un_key] = (cnt, lock_until)
-            c.close(); time.sleep(1)
+            FAILED_LOGINS[key] = (cnt, lock_until)
+            c.close()
+            time.sleep(0.1 + secrets.randbelow(400) / 1000.0)
             return self.send(200, login_page("ឈ្មោះអ្នកប្រើ ឬពាក្យសម្ងាត់មិនត្រឹមត្រូវទេ។"))
         u = self.user()
         if not u:
@@ -1079,8 +1176,8 @@ class H(BaseHTTPRequestHandler):
                 row = c.execute("select pw from users where id=?", (u["id"],)).fetchone()
                 if not row or not chk(cur_pw, row["pw"]):
                     return self.password_page(u, "ពាក្យសម្ងាត់បច្ចុប្បន្នមិនត្រឹមត្រូវទេ។")
-                if len(new_pw) < 6:
-                    return self.password_page(u, "ពាក្យសម្ងាត់ថ្មីត្រូវមានយ៉ាងតិច ៦ តួអក្សរ។")
+                if len(new_pw) < 8:
+                    return self.password_page(u, "ពាក្យសម្ងាត់ថ្មីត្រូវមានយ៉ាងតិច ៨ តួអក្សរ។")
                 if new_pw != cfm_pw:
                     return self.password_page(u, "ការបញ្ជាក់ពាក្យសម្ងាត់ថ្មីមិនដូចគ្នាទេ។")
                 c.execute("update users set pw=? where id=?", (hp(new_pw), u["id"]))
@@ -1088,11 +1185,33 @@ class H(BaseHTTPRequestHandler):
                 log_act(c, u["id"], "ប្តូរពាក្យសម្ងាត់", u["username"])
                 c.commit()
                 return self.password_page(u, "បានប្តូរពាក្យសម្ងាត់ដោយជោគជ័យ។", ok=True)
+
             if p == "/backup/restore" and T:
                 if "backup_file" not in files:
-                    return self.err(u, "សូមជ្រើសរើសឯកសារ .json។")
+                    return self.err(u, "សូមជ្រើសរើសឯកសារ .zip ឬ .json។")
+                raw = files["backup_file"][1]
+                if not raw:
+                    return self.err(u, "ឯកសារទទេ។")
                 try:
-                    pkg = json.loads(files["backup_file"][1].decode("utf-8"))
+                    if raw[:2] == b"PK":
+                        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                            pkg = json.loads(zf.read("data.json").decode("utf-8"))
+                            uploads = {}
+                            for name in zf.namelist():
+                                if name.startswith("uploads/") and "/" not in name[len("uploads/"):]:
+                                    fn = name[len("uploads/"):]
+                                    if re.fullmatch(r"[0-9a-f]+\.[a-z0-9]+", fn):
+                                        uploads[fn] = zf.read(name)
+                    else:
+                        pkg = json.loads(raw.decode("utf-8"))
+                        uploads = {}
+                        for fn, b64 in (pkg.get("uploads") or {}).items():
+                            base_fn = os.path.basename(fn)
+                            if base_fn and re.fullmatch(r"[0-9a-f]+\.[a-z0-9]+", base_fn):
+                                try:
+                                    uploads[base_fn] = base64.b64decode(b64)
+                                except Exception:
+                                    pass
                     tbls = pkg["tables"]
                     for req_t in ("users", "classes", "enroll", "items", "subs", "comments"):
                         if req_t not in tbls:
@@ -1106,7 +1225,8 @@ class H(BaseHTTPRequestHandler):
                 c.execute("delete from enroll")
                 c.execute("delete from classes")
                 c.execute("delete from users")
-                c.execute("delete from sessions where user_id<>?", (u["id"],))
+                c.execute("delete from activity_log")
+                c.execute("delete from sessions")
                 for r in tbls["users"]:
                     c.execute("insert or replace into users(id,name,role,username,pw) values(?,?,?,?,?)",
                               (r["id"], r["name"], r["role"], r["username"], r["pw"]))
@@ -1125,17 +1245,18 @@ class H(BaseHTTPRequestHandler):
                 for r in tbls["comments"]:
                     c.execute("insert or replace into comments(id,item_id,user_id,body,at) values(?,?,?,?,?)",
                               (r["id"], r["item_id"], r["user_id"], r["body"], r["at"]))
-                for fn, b64 in (pkg.get("uploads") or {}).items():
-                    base_fn = os.path.basename(fn)
-                    if base_fn and re.fullmatch(r"[0-9a-f]+\.[a-z0-9]+", base_fn):
-                        try:
-                            with open(os.path.join(UP, base_fn), "wb") as fh:
-                                fh.write(base64.b64decode(b64))
-                        except Exception:
-                            pass
-                log_act(c, u["id"], "Restore ទិន្នន័យ", "Restored from JSON backup")
+                for r in tbls.get("activity_log", []):
+                    c.execute("insert or replace into activity_log(id,user_id,action,detail,at) values(?,?,?,?,?)",
+                              (r["id"], r.get("user_id"), r["action"], r.get("detail", ""), r["at"]))
+                for fn, data in uploads.items():
+                    try:
+                        with open(os.path.join(UP, fn), "wb") as fh:
+                            fh.write(data)
+                    except OSError:
+                        pass
                 c.commit()
-                return self.go("/backup", msg="បាន Restore ទិន្នន័យដោយជោគជ័យ។")
+                return self.go("/login", msg="បាន Restore ទិន្នន័យដោយជោគជ័យ។ សូមចូលម្តងទៀត។")
+
             if p == "/class/new" and T:
                 if f.get("name", "").strip():
                     nm = f["name"].strip()
@@ -1172,8 +1293,8 @@ class H(BaseHTTPRequestHandler):
                 if row and row["role"] != "student":
                     return self.err(u, "ឈ្មោះអ្នកប្រើនេះមិនមែនជាគណនីសិស្សទេ។")
                 if not row:
-                    if not nm or len(pw) < 6:
-                        return self.err(u, "សិស្សថ្មីត្រូវការឈ្មោះពេញ និងពាក្យសម្ងាត់យ៉ាងតិច ៦ តួអក្សរ។")
+                    if not nm or len(pw) < 8:
+                        return self.err(u, "សិស្សថ្មីត្រូវការឈ្មោះពេញ និងពាក្យសម្ងាត់យ៉ាងតិច ៨ តួអក្សរ។")
                     c.execute("insert into users(name,role,username,pw) values(?,?,?,?)", (nm, "student", un, hp(pw)))
                     sid = c.execute("select id from users where username=?", (un,)).fetchone()[0]
                     log_act(c, u["id"], "បន្ថែមសិស្សថ្មី", f"{nm} ({un})")
@@ -1182,8 +1303,8 @@ class H(BaseHTTPRequestHandler):
                     if nm:
                         c.execute("update users set name=? where id=?", (nm, sid))
                     if pw:
-                        if len(pw) < 6:
-                            return self.err(u, "ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៦ តួអក្សរ។")
+                        if len(pw) < 8:
+                            return self.err(u, "ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៨ តួអក្សរ។")
                         c.execute("update users set pw=? where id=?", (hp(pw), sid))
                     log_act(c, u["id"], "កែទិន្នន័យសិស្ស", un)
                 for k in f:
@@ -1201,7 +1322,7 @@ class H(BaseHTTPRequestHandler):
                     if len(parts) < 3:
                         continue
                     nm, un, pw = parts[0], parts[1].lower(), parts[2]
-                    if not nm or len(pw) < 6 or not re.fullmatch(r"[a-z0-9_.]{2,30}", un):
+                    if not nm or len(pw) < 8 or not re.fullmatch(r"[a-z0-9_.]{2,30}", un):
                         continue
                     ex = c.execute("select id,role from users where username=?", (un,)).fetchone()
                     if ex:
@@ -1242,6 +1363,7 @@ class H(BaseHTTPRequestHandler):
                 return self.go("/students", msg="បានលុបគណនីសិស្សចេញរួចរាល់។")
             m = re.fullmatch(r"/class/(\d+)/item", p)
             if m and T:
+                saved_fn = ""
                 try:
                     base_cid = int(m[1])
                     kind = (f.get("kind") or "").strip()
@@ -1254,8 +1376,11 @@ class H(BaseHTTPRequestHandler):
                         fn = save(*files["file"])
                         if not fn:
                             return self.err(u, f"ប្រភេទឯកសារនេះមិនត្រូវបានអនុញ្ញាត ឬមានទំហំធំជាង {MAX_MB} MB។")
+                        saved_fn = fn
                     resub = 1 if f.get("allow_resubmit") == "1" else 0
                     lk = safe_external_url(f.get("link_url", ""))
+                    opens_v = f.get("opens", "") if valid_dt(f.get("opens", "")) else ""
+                    due_v = f.get("due", "") if valid_dt(f.get("due", "")) else ""
                     target_cids = []
                     for k in f:
                         m_ex = re.fullmatch(r"extra_c(\d+)", k)
@@ -1272,13 +1397,15 @@ class H(BaseHTTPRequestHandler):
                             use_fn = copy_stored_file(fn) if (fn and os.path.isfile(os.path.join(UP, fn))) else ""
                         use_fname = fname if use_fn else ""
                         c.execute("insert into items(class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit,submissions_open,link_url) values(?,?,?,?,?,?,?,?,?,?,1,?)",
-                                  (tcid, kind, title, f.get("info", ""), use_fn, use_fname,
-                                   f.get("opens", ""), f.get("due", ""), (f.get("max_score") or "").strip(), resub, lk))
+                                  (tcid, kind, title, f.get("info", "")[:MAX_COMMENT * 4], use_fn, use_fname,
+                                   opens_v, due_v, (f.get("max_score") or "").strip(), resub, lk))
                     log_act(c, u["id"], "បង្ហោះធាតុថ្មី", f"{title} ({len(target_cids)} ថ្នាក់)")
                     c.commit()
                     return self.go(f"/class/{base_cid}", msg=f"បានបង្ហោះទៅកាន់ថ្នាក់ចំនួន {len(target_cids)} ដោយជោគជ័យ។")
                 except Exception as exc:
                     c.rollback()
+                    if saved_fn:
+                        rm_file(saved_fn)
                     return self.err(u, f"មិនអាចបង្ហោះធាតុបានទេ៖ {exc}", 500)
             m = re.fullmatch(r"/item/(\d+)/edit", p)
             if m and T:
@@ -1302,9 +1429,11 @@ class H(BaseHTTPRequestHandler):
                 resub = 1 if f.get("allow_resubmit") == "1" else 0
                 sub_open = 1 if f.get("submissions_open") == "1" else 0
                 lk = safe_external_url(f.get("link_url", ""))
+                opens_v = f.get("opens", "") if valid_dt(f.get("opens", "")) else ""
+                due_v = f.get("due", "") if valid_dt(f.get("due", "")) else ""
                 c.execute("update items set kind=?,title=?,info=?,file=?,fname=?,opens=?,due=?,max_score=?,allow_resubmit=?,submissions_open=?,link_url=? where id=?",
-                          (f["kind"], f["title"].strip(), f.get("info", ""), fn, fname,
-                           f.get("opens", ""), f.get("due", ""), f.get("max_score", "").strip(), resub, sub_open, lk, iid))
+                          (f["kind"], f["title"].strip(), f.get("info", "")[:MAX_COMMENT * 4], fn, fname,
+                           opens_v, due_v, f.get("max_score", "").strip(), resub, sub_open, lk, iid))
                 log_act(c, u["id"], "កែប្រែធាតុ", f"id={iid} -> {f['title'].strip()}")
                 c.commit()
                 return self.go(f"/item/{iid}", msg="បានរក្សាទុកការកែប្រែធាតុរួចរាល់។")
@@ -1385,6 +1514,8 @@ class H(BaseHTTPRequestHandler):
                 txt = (f.get("body", "") or "").strip()
                 if not txt:
                     return self.err(u, "សូមសរសេរមតិយោបល់ ឬសំណួរជាមុនសិន។")
+                if len(txt) > MAX_COMMENT:
+                    return self.err(u, f"មតិយោបល់វែងពេក (អតិបរមា {MAX_COMMENT} តួអក្សរ)។")
                 c.execute("insert into comments(item_id,user_id,body,at) values(?,?,?,?)", (iid, u["id"], txt, now()))
                 c.commit()
                 return self.go(f"/item/{iid}", msg="បានផ្ញើមតិយោបល់ដោយជោគជ័យ។")
@@ -1408,21 +1539,29 @@ class H(BaseHTTPRequestHandler):
                 fn = save(*files["file"])
                 if not fn:
                     return self.err(u, f"ប្រភេទឯកសារនេះមិនត្រូវបានអនុញ្ញាត ឬមានទំហំធំជាង {MAX_MB} MB។")
-                late = 1 if (i["due"] and t > i["due"]) else 0
-                if old:
-                    rm_file(old["file"])
-                    c.execute("update subs set file=?,fname=?,at=?,late=? where id=?", (fn, files["file"][0], t, late, old["id"]))
-                else:
-                    c.execute("insert into subs(item_id,student_id,file,fname,at,late) values(?,?,?,?,?,?)", (i["id"], u["id"], fn, files["file"][0], t, late))
-                log_act(c, u["id"], "ផ្ញើកិច្ចការ", f"item={i['id']}, file={files['file'][0]}")
-                c.commit()
+                try:
+                    late = 1 if (i["due"] and t > i["due"]) else 0
+                    if old:
+                        rm_file(old["file"])
+                        c.execute("update subs set file=?,fname=?,at=?,late=? where id=?", (fn, files["file"][0], t, late, old["id"]))
+                    else:
+                        c.execute("insert into subs(item_id,student_id,file,fname,at,late) values(?,?,?,?,?,?)", (i["id"], u["id"], fn, files["file"][0], t, late))
+                    log_act(c, u["id"], "ផ្ញើកិច្ចការ", f"item={i['id']}, file={files['file'][0]}")
+                    c.commit()
+                except Exception:
+                    c.rollback()
+                    rm_file(fn)
+                    return self.err(u, "មិនអាចផ្ញើកិច្ចការបានទេ។ សូមព្យាយាមម្តងទៀត។", 500)
                 return self.go(f"/item/{i['id']}", msg="បានផ្ញើឯកសារកិច្ចការដោយជោគជ័យ។")
             m = re.fullmatch(r"/grade/(\d+)", p)
             if m and T:
                 s = c.execute("select item_id from subs where id=?", (int(m[1]),)).fetchone()
                 if not s:
                     return self.err(u, "រកមិនឃើញទិន្នន័យនេះទេ។", 404)
-                c.execute("update subs set score=?,feedback=? where id=?", (f.get("score", "").strip(), f.get("feedback", "").strip(), int(m[1])))
+                fb = f.get("feedback", "").strip()
+                if len(fb) > MAX_COMMENT:
+                    return self.err(u, f"មតិយោបល់វែងពេក (អតិបរមា {MAX_COMMENT} តួអក្សរ)។")
+                c.execute("update subs set score=?,feedback=? where id=?", (f.get("score", "").strip(), fb, int(m[1])))
                 log_act(c, u["id"], "ដាក់ពិន្ទុ", f"sub={m[1]} -> score={f.get('score', '').strip()}")
                 c.commit()
                 return self.go(f"/item/{s['item_id']}", msg="បានរក្សាទុកពិន្ទុ និងមតិយោបល់រួចរាល់។")
