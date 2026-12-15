@@ -10,8 +10,10 @@ from email import policy
 from urllib.parse import parse_qs, urlparse, quote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DB = os.path.join(HERE, "portal.db")
-UP = os.path.join(HERE, "uploads")
+DATA_DIR = (os.environ.get("PORTAL_DATA") or "").strip() or HERE
+os.makedirs(DATA_DIR, exist_ok=True)
+DB = os.path.join(DATA_DIR, "portal.db")
+UP = os.path.join(DATA_DIR, "uploads")
 MAX_MB = 25
 ALLOWED = {"pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "jpg", "jpeg", "png", "txt", "mp4"}
 KINDS = {"lesson": "មេរៀន", "homework": "កិច្ចការផ្ទះ", "exam": "ប្រឡង"}
@@ -137,11 +139,9 @@ create table if not exists activity_log(id integer primary key,user_id int,actio
     ensure_col(c, "items", "link_url", "text default ''")
     ensure_col(c, "sessions", "csrf", "text default ''")
     if not c.execute("select 1 from users").fetchone():
-        pw = secrets.token_urlsafe(8)
+        pw = (os.environ.get("TEACHER_INIT_PW") or "").strip() or secrets.token_urlsafe(10)
         c.execute("insert into users(name,role,username,pw) values('គ្រូបង្រៀន','teacher','teacher',?)", (hp(pw),))
         print("\nFirst run. Teacher login ->  username: teacher   password:", pw, "\n", flush=True)
-    # Temporary teacher password reset for initial login (remove after logging in)
-    c.execute("update users set pw=? where username='teacher'", (hp("Teacher123!"),))
     c.commit()
     c.close()
 
@@ -207,7 +207,7 @@ def web_viewer_html(url, fname):
         media = (f'<img id="pv-img" src="{safe_url}" alt="{safe_name}" '
                  f'style="max-width:100%;height:auto;border-radius:8px;display:block;margin:0 auto">')
     elif ext == "mp4":
-        media = (f'<video id="pv-vid" controls preload="metadata" src="{safe_url}" '
+        media = (f'<video id="pv-vid" controls playsinline webkit-playsinline preload="metadata" src="{safe_url}" '
                  f'style="width:100%;max-height:520px;border-radius:8px;background:#000"></video>')
     elif ext == "txt":
         media = (f'<iframe id="pv-frame" src="{safe_url}" title="{safe_name}" '
@@ -694,11 +694,12 @@ class H(BaseHTTPRequestHandler):
             total_mx = 0.0
             has_num = False
             for x in gradable:
+                has_sub = bool(x["sid"])
                 sc_disp = fmt_score(x["score"], x["max_score"]) or '<span class="mu">មិនទាន់ដាក់ពិន្ទុ</span>'
-                st_disp = '<span class="bad">ផ្ញើយឺត</span>' if x["late"] else ('<span class="ok">បានផ្ញើ</span>' if x["sid"] else '<span class="mu">មិនទាន់ផ្ញើ</span>')
+                st_disp = '<span class="bad">ផ្ញើយឺត</span>' if (has_sub and x["late"]) else ('<span class="ok">បានផ្ញើ</span>' if has_sub else '<span class="mu">មិនទាន់ផ្ញើ</span>')
                 sum_trs += f'<tr><td><a href="/item/{x["id"]}">{E(x["title"])}</a></td><td>{st_disp}</td><td>{sc_disp}</td></tr>'
                 try:
-                    if (x["score"] or "").strip():
+                    if has_sub and (x["score"] or "").strip():
                         total_sc += float(x["score"].strip())
                         has_num = True
                     if (x["max_score"] or "").strip():
@@ -996,8 +997,10 @@ class H(BaseHTTPRequestHandler):
         c.close()
         if not ok or not r["file"]:
             return self.err(u, "រកមិនឃើញឯកសារទេ។", 404)
-        with open(os.path.join(UP, r["file"]), "rb") as fh:
-            data = fh.read()
+        fp = os.path.join(UP, r["file"])
+        if not os.path.isfile(fp):
+            return self.err(u, "រកមិនឃើញឯកសារទេ។", 404)
+        total_sz = os.path.getsize(fp)
         ext = file_ext(r["fname"])
         if inline and ext in INLINE_EXTS:
             ctype = MIME_TYPES.get(ext, "application/octet-stream")
@@ -1005,7 +1008,31 @@ class H(BaseHTTPRequestHandler):
         else:
             ctype = "application/octet-stream"
             disp = "attachment"
-        self.send(200, data, ctype, [("Content-Disposition", f"{disp}; filename*=UTF-8''" + quote(r["fname"]))])
+        rng = self.headers.get("Range", "").strip()
+        if rng.startswith("bytes="):
+            spec = rng[6:].split(",", 1)[0].strip()
+            start_s, end_s = (spec.split("-", 1) + [""])[:2]
+            start = to_int(start_s, 0)
+            end = to_int(end_s, total_sz - 1)
+            if start is not None and start >= 0 and end is not None and start <= end < total_sz:
+                length = end - start + 1
+                with open(fp, "rb") as fh:
+                    fh.seek(start)
+                    chunk = fh.read(length)
+                self.send_response(206)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total_sz}")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Disposition", f"{disp}; filename*=UTF-8''" + quote(r["fname"]))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+        with open(fp, "rb") as fh:
+            data = fh.read()
+        extra = [("Content-Disposition", f"{disp}; filename*=UTF-8''" + quote(r["fname"])), ("Accept-Ranges", "bytes")]
+        self.send(200, data, ctype, extra)
 
     # ---------- POST ----------
     def do_POST(self):
