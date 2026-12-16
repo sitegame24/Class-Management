@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Student portal with Gradebook, To-Do, Announcements, Attendance, Quiz, Multi-teacher, Settings.
-Run: python3 app.py [port]   (Python 3.9+; on Windows also: pip install tzdata)"""
+"""Student portal — Class-focused edition.
+Run: python3 app.py [port]   (Python 3.9+; Windows: pip install tzdata)"""
 import os, re, sys, math, csv, io, json, base64, time, hmac, uuid, html, sqlite3, secrets, hashlib, zipfile
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -36,6 +36,8 @@ MIME_TYPES = {
 os.makedirs(UP, exist_ok=True)
 FAILED_LOGINS = {}
 HTTPS_MODE = os.environ.get("PORTAL_HTTPS") == "1"
+WEEKDAYS_KM = ["ច័ន្ទ", "អង្គារ", "ពុធ", "ព្រហស្បតិ៍", "សុក្រ", "សៅរ៍", "អាទិត្យ"]
+JOIN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 def get_tz():
@@ -52,6 +54,8 @@ nice = lambda t: E(t.replace("T", " ")) if t else ""
 file_ext = lambda fn: fn.rsplit(".", 1)[-1].lower() if fn and "." in fn else ""
 is_staff = lambda u: bool(u and u.get("role") in ("teacher", "admin"))
 is_admin = lambda u: bool(u and u.get("role") == "admin")
+today_iso = lambda: datetime.now(TZ).strftime("%Y-%m-%d")
+today_wd = lambda: datetime.now(TZ).weekday()
 
 
 def to_int(val, default=None):
@@ -69,7 +73,8 @@ def to_float(val, default=0.0):
         s = ("" if val is None else str(val)).strip()
         if not s:
             return default
-        return float(s)
+        x = float(s)
+        return x if math.isfinite(x) else default
     except (ValueError, TypeError):
         return default
 
@@ -91,6 +96,10 @@ def valid_date(s):
     return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", s or ""))
 
 
+def valid_time(s):
+    return bool(re.fullmatch(r"\d{2}:\d{2}", s or ""))
+
+
 def parse_dt(s):
     try:
         return datetime.strptime(s, "%Y-%m-%dT%H:%M").replace(tzinfo=TZ)
@@ -106,9 +115,7 @@ def safe_external_url(u):
     if low.startswith("https://"):
         return s
     if low.startswith("http://"):
-        if HTTPS_MODE:
-            return ""
-        return s
+        return "" if HTTPS_MODE else s
     return ""
 
 
@@ -199,15 +206,23 @@ def log_act(c, user_id, action, detail=""):
         pass
 
 
+def gen_join_code(c):
+    for _ in range(20):
+        code = "".join(secrets.choice(JOIN_ALPHABET) for _ in range(6))
+        if not c.execute("select 1 from classes where join_code=?", (code,)).fetchone():
+            return code
+    return secrets.token_hex(4).upper()
+
+
 def init():
     c = db()
     c.executescript("""
 create table if not exists settings(key text primary key, val text);
 create table if not exists users(id integer primary key,name text,role text,username text unique,pw text);
-create table if not exists classes(id integer primary key,name text,teacher_id int default 0);
+create table if not exists classes(id integer primary key,name text,teacher_id int default 0,join_code text default '',w_homework real default 0,w_quiz real default 0,w_exam real default 0,pass_pct real default 50);
 create table if not exists class_teachers(class_id int,teacher_id int,primary key(class_id,teacher_id));
 create table if not exists enroll(student_id int,class_id int,primary key(student_id,class_id));
-create table if not exists items(id integer primary key,class_id int,kind text,title text,info text,file text,fname text,opens text,due text,max_score text,allow_resubmit int default 0,submissions_open int default 1,link_url text default '',duration_min int default 30);
+create table if not exists items(id integer primary key,class_id int,kind text,title text,info text,file text,fname text,opens text,due text,max_score text,allow_resubmit int default 0,submissions_open int default 1,link_url text default '',duration_min int default 30,pinned int default 0);
 create table if not exists subs(id integer primary key,item_id int,student_id int,file text,fname text,at text,late int,score text,feedback text,unique(item_id,student_id));
 create table if not exists sessions(tok text primary key,user_id int,csrf text,last_used text default '');
 create table if not exists item_views(item_id int,student_id int,viewed_at text,primary key(item_id,student_id));
@@ -217,35 +232,36 @@ create table if not exists announcements(id integer primary key,class_id int,tit
 create table if not exists attendance(id integer primary key,class_id int,student_id int,date text,status text,note text,unique(class_id,student_id,date));
 create table if not exists quiz_questions(id integer primary key,item_id int,q text,opt_a text,opt_b text,opt_c text,opt_d text,correct_idx int,points real default 1);
 create table if not exists quiz_attempts(id integer primary key,item_id int,student_id int,answers_json text,score real,max_score real,started_at text,submitted_at text,unique(item_id,student_id));
+create table if not exists class_timetable(id integer primary key,class_id int,day_idx int,start_time text,end_time text,subject text,room text);
+create table if not exists class_posts(id integer primary key,class_id int,user_id int,body text,at text,pinned int default 0,locked int default 0);
+create table if not exists class_post_replies(id integer primary key,post_id int,user_id int,body text,at text);
+create table if not exists report_notes(class_id int,student_id int,body text,at text,primary key(class_id,student_id));
 """)
-    ensure_col(c, "items", "allow_resubmit", "int default 0")
-    ensure_col(c, "items", "submissions_open", "int default 1")
-    ensure_col(c, "items", "link_url", "text default ''")
-    ensure_col(c, "items", "duration_min", "int default 30")
-    ensure_col(c, "sessions", "csrf", "text default ''")
-    ensure_col(c, "sessions", "last_used", "text default ''")
-    ensure_col(c, "classes", "teacher_id", "int default 0")
-
-    # upgrade existing teacher to admin if no admin exists
+    for col, defn in [("allow_resubmit", "int default 0"), ("submissions_open", "int default 1"),
+                      ("link_url", "text default ''"), ("duration_min", "int default 30"),
+                      ("pinned", "int default 0")]:
+        ensure_col(c, "items", col, defn)
+    for col, defn in [("csrf", "text default ''"), ("last_used", "text default ''")]:
+        ensure_col(c, "sessions", col, defn)
+    for col, defn in [("teacher_id", "int default 0"), ("join_code", "text default ''"),
+                      ("w_homework", "real default 0"), ("w_quiz", "real default 0"),
+                      ("w_exam", "real default 0"), ("pass_pct", "real default 50")]:
+        ensure_col(c, "classes", col, defn)
     if not c.execute("select 1 from users where role='admin'").fetchone():
         c.execute("update users set role='admin' where role='teacher'")
-
-    # default settings
-    for k, v in [("school_name", "ប្រព័ន្ធគ្រប់គ្រងថ្នាក់រៀន"),
-                 ("school_logo", ""),
-                 ("session_days", "30"),
-                 ("max_mb", str(MAX_MB))]:
+    for k, v in [("school_name", "ប្រព័ន្ធគ្រប់គ្រងថ្នាក់រៀន"), ("school_logo", ""),
+                 ("session_days", "30"), ("max_mb", str(MAX_MB))]:
         if not c.execute("select 1 from settings where key=?", (k,)).fetchone():
             set_setting(c, k, v)
-
-    # prune sessions
+    # generate join codes for legacy classes
+    for cl in c.execute("select id from classes where join_code='' or join_code is null").fetchall():
+        c.execute("update classes set join_code=? where id=?", (gen_join_code(c), cl["id"]))
     try:
         days = to_int(get_setting(c, "session_days", "30"), 30)
         cutoff = (datetime.now(TZ) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M")
         c.execute("delete from sessions where last_used<>'' and last_used<?", (cutoff,))
     except Exception:
         pass
-
     if not c.execute("select 1 from users").fetchone():
         pw = (os.environ.get("TEACHER_INIT_PW") or "").strip()
         if not pw:
@@ -337,7 +353,7 @@ def web_viewer_html(url, fname):
         '<button type="button" class="secondary sm" onclick="toggleFullscreen()">ពេញអេក្រង់</button>'
     )
     return (f'<div class="box"><div class="row" style="justify-content:space-between;margin-bottom:10px">'
-            f'<b>មើលលើគេហទំព័រ (View on web)</b><div class="row">{size_btns}</div></div><div id="pv-wrap">{media}</div></div>')
+            f'<b>មើលលើគេហទំព័រ</b><div class="row">{size_btns}</div></div><div id="pv-wrap">{media}</div></div>')
 
 
 CSS = """
@@ -355,8 +371,7 @@ header a,main a{color:var(--a)}
 .nav-user{color:var(--mu);font-weight:600;cursor:default;pointer-events:none}
 .nav-divider{width:1px;height:20px;background:var(--ln);margin:0 4px}
 .nav-links > .nav-theme{border:1px solid var(--ln);color:var(--a);background:transparent}
-.nav-links > .nav-logout{color:var(--bad)}
-.nav-links > .nav-logout:hover{background:rgba(181,68,110,.08);border-color:rgba(181,68,110,.3);color:var(--bad)}
+.nav-form{display:inline;margin:0}.nav-form button{margin:0;background:transparent;color:var(--bad);border:1px solid transparent;padding:6px 12px;border-radius:8px;font-size:.92rem}.nav-form button:hover{background:rgba(181,68,110,.08);border-color:rgba(181,68,110,.3)}
 main{max-width:1100px;margin:0 auto;padding:24px 16px 84px}
 h1{margin:0 0 12px;font-size:1.65rem}h2{font-size:1.2rem;margin:28px 0 10px}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:16px}
@@ -388,9 +403,25 @@ td input[type=text]{width:auto;min-width:75px}
 .comment-item{padding:10px 0;border-top:1px solid var(--ln)}.comment-item:first-child{border-top:0;padding-top:0}
 .top-btn{position:fixed;right:18px;bottom:18px;z-index:25;border-radius:999px;padding:8px 14px;margin:0;box-shadow:0 4px 12px rgba(0,0,0,.15)}
 :focus-visible{outline:3px solid var(--a);outline-offset:2px}
-.nav-form{display:inline;margin:0}.nav-form button{margin:0;background:transparent;color:var(--bad);border:1px solid transparent;padding:6px 12px;border-radius:8px;font-size:.92rem}.nav-form button:hover{background:rgba(181,68,110,.08);border-color:rgba(181,68,110,.3)}
 .gb-tot{background:rgba(31,111,178,.08);font-weight:700}
 .timer-box{background:var(--warn);color:#fff;padding:8px 14px;border-radius:8px;font-weight:700;display:inline-block}
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--ln);margin-bottom:16px;flex-wrap:wrap;overflow-x:auto}
+.tab{padding:8px 14px;border-radius:8px 8px 0 0;text-decoration:none;color:var(--mu);border:1px solid transparent;border-bottom:none;font-size:.9rem;white-space:nowrap}
+.tab:hover{background:var(--bg)}
+.tab.active{background:var(--s);color:var(--a);border-color:var(--ln);font-weight:600}
+.att-row-actions{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.badge-pin{background:var(--warn);color:#fff;font-size:.72rem;padding:1px 7px;border-radius:999px;margin-left:6px}
+.post-item{padding:14px 0;border-top:1px solid var(--ln)}
+.post-item:first-child{border-top:0;padding-top:0}
+.post-reply{padding:8px 0 8px 20px;border-top:1px dashed var(--ln);margin-top:8px}
+.print-only{display:none}
+@media print{
+  header,.nav-links,.tabs,.top-btn,button,.no-print,form{display:none!important}
+  body{background:#fff}
+  main{max-width:100%;padding:0}
+  .print-only{display:block}
+  .card,.box,table{border:1px solid #999;box-shadow:none}
+}
 """
 
 THEME_BOOTSTRAP = ("<script>try{const t=localStorage.getItem('portal_theme');"
@@ -435,6 +466,9 @@ UI_JS = """
     } else if (target && target.requestFullscreen) {
       target.requestFullscreen().catch(()=>{});
     }
+  };
+  window.setAllAttendance = function(val){
+    document.querySelectorAll('select[name^="st_"]').forEach(s => { s.value = val; });
   };
   document.addEventListener('submit', function(ev){
     const form = ev.target;
@@ -487,6 +521,7 @@ def page(title, body, u=None, qs=None, c=None):
             extra_nav = (
                 '<a href="/todo">កិច្ចការត្រូវធ្វើ</a>'
                 '<a href="/announcements">ជូនដំណឹង</a>'
+                '<a href="/join">ចូលថ្នាក់ដោយកូដ</a>'
             )
         who = (
             '<div class="nav-links">'
@@ -508,10 +543,10 @@ def page(title, body, u=None, qs=None, c=None):
     top_btn = '<button type="button" class="secondary top-btn" onclick="window.scrollTo({top:0,behavior:\'smooth\'})">&uarr; ទៅលើ</button>' if u else ""
     return (f'<!doctype html><html lang="km"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{E(title)} - {E(school_name)}</title>'
-            f'<link rel="stylesheet" href="/static/app.css?v=4">{THEME_BOOTSTRAP}</head><body>'
+            f'<link rel="stylesheet" href="/static/app.css?v=6">{THEME_BOOTSTRAP}</head><body>'
             f'<header><a class="brand" href="/">{E(school_name)}</a>{who}</header>'
             f'<main>{bn}{body}</main>{top_btn}'
-            f'<script src="/static/app.js?v=4"></script></body></html>')
+            f'<script src="/static/app.js?v=6"></script></body></html>')
 
 
 def login_page(msg=""):
@@ -550,7 +585,6 @@ def fmt_score(score, max_score):
 
 
 def clean_score(val, mx=""):
-    """Return normalized numeric score string, "" if empty, None if invalid."""
     v = (val or "").strip()
     if not v:
         return ""
@@ -575,6 +609,98 @@ def status(s, max_score=""):
     if sc:
         t += f' &middot; ពិន្ទុ៖ <b>{sc}</b>'
     return t
+
+
+def class_tabs(cid, active, T):
+    tabs = [("all", f"/class/{cid}", "ទាំងអស់")]
+    for k, lbl in [("lesson", "មេរៀន"), ("homework", "កិច្ចការផ្ទះ"), ("exam", "ប្រឡង"), ("quiz", "Quiz")]:
+        tabs.append((k, f"/class/{cid}?tab={k}", lbl))
+    if T:
+        tabs += [
+            ("gradebook", f"/class/{cid}/gradebook", "📊 ពិន្ទុ"),
+            ("attendance", f"/class/{cid}/attendance", "✅ វត្តមាន"),
+            ("calendar", f"/class/{cid}/calendar", "📅 ប្រតិទិន"),
+            ("discussion", f"/class/{cid}/discussion", "💬 ពិភាក្សា"),
+            ("students", f"/class/{cid}/students", "👥 សិស្ស"),
+            ("analytics", f"/class/{cid}/analytics", "📈 វិភាគ"),
+            ("reports", f"/class/{cid}/report", "📄 ព្រឹត្តិបត្រ"),
+            ("settings", f"/class/{cid}/settings", "⚙️ កំណត់"),
+        ]
+    else:
+        tabs += [
+            ("attendance", f"/class/{cid}/attendance", "✅ វត្តមាន"),
+            ("calendar", f"/class/{cid}/calendar", "📅 ប្រតិទិន"),
+            ("discussion", f"/class/{cid}/discussion", "💬 ពិភាក្សា"),
+        ]
+    html_t = '<div class="tabs">' + "".join(
+        f'<a class="tab{" active" if k == active else ""}" href="{url}">{lbl}</a>'
+        for k, url, lbl in tabs) + '</div>'
+    return html_t
+
+
+def class_grades(c, cid):
+    """Return (cl, items, students, rows) - rows sorted by rank."""
+    cl = c.execute("select * from classes where id=?", (cid,)).fetchone()
+    items = c.execute(
+        "select * from items where class_id=? and kind in ('homework','exam','quiz') order by id asc",
+        (cid,)).fetchall()
+    students = c.execute(
+        "select u.id,u.name from users u join enroll e on e.student_id=u.id where e.class_id=? order by u.name",
+        (cid,)).fetchall()
+    subs = {}
+    for s in c.execute(
+        "select s.student_id,s.item_id,s.score from subs s join items i on i.id=s.item_id "
+        "where i.class_id=? and i.kind in ('homework','exam','quiz')", (cid,)).fetchall():
+        subs[(s["student_id"], s["item_id"])] = (s["score"] or "").strip()
+    w_hw = to_float(cl["w_homework"], 0)
+    w_qz = to_float(cl["w_quiz"], 0)
+    w_ex = to_float(cl["w_exam"], 0)
+    use_w = (w_hw + w_qz + w_ex) > 0
+    weights = {"homework": w_hw, "quiz": w_qz, "exam": w_ex}
+    pass_pct = to_float(cl["pass_pct"], 50)
+    out = []
+    for st in students:
+        by_kind = {"homework": [], "quiz": [], "exam": []}
+        sc_map = {}
+        for it in items:
+            sc = subs.get((st["id"], it["id"]), "")
+            sc_map[it["id"]] = sc
+            mx = to_float(it["max_score"], 0)
+            if sc and mx > 0:
+                try:
+                    by_kind[it["kind"]].append(float(sc) / mx)
+                except ValueError:
+                    pass
+        if use_w:
+            num = den = 0.0
+            for k, w in weights.items():
+                if w > 0 and by_kind[k]:
+                    num += (sum(by_kind[k]) / len(by_kind[k])) * w
+                    den += w
+            avg = (num / den * 100) if den > 0 else None
+        else:
+            ratios = [r for vals in by_kind.values() for r in vals]
+            avg = (sum(ratios) / len(ratios) * 100) if ratios else None
+        if avg is None:
+            letter = ""
+        elif avg >= 90:
+            letter = "A"
+        elif avg >= 80:
+            letter = "B"
+        elif avg >= 70:
+            letter = "C"
+        elif avg >= 60:
+            letter = "D"
+        elif avg >= pass_pct:
+            letter = "E"
+        else:
+            letter = "F"
+        out.append({"id": st["id"], "name": st["name"], "scores": sc_map,
+                    "avg": avg, "letter": letter})
+    out.sort(key=lambda r: (r["avg"] is None, -(r["avg"] or 0), r["name"]))
+    for i, r in enumerate(out, 1):
+        r["rank"] = i if r["avg"] is not None else None
+    return cl, items, students, out
 
 
 class H(BaseHTTPRequestHandler):
@@ -729,6 +855,8 @@ class H(BaseHTTPRequestHandler):
             return self.download_backup_zip(u)
         if p == "/logs" and is_staff(u):
             return self.logs_page(u, qs)
+        if p == "/join":
+            return self.join_page(u, qs)
         m = re.fullmatch(r"/class/(\d+)", p)
         if m:
             return self.classpage(u, int(m[1]), qs)
@@ -744,6 +872,30 @@ class H(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/class/(\d+)/attendance", p)
         if m:
             return self.attendance_page(u, int(m[1]), qs)
+        m = re.fullmatch(r"/class/(\d+)/attendance\.csv", p)
+        if m and is_staff(u):
+            return self.attendance_csv(u, int(m[1]))
+        m = re.fullmatch(r"/class/(\d+)/students", p)
+        if m and is_staff(u):
+            return self.class_students(u, int(m[1]), qs)
+        m = re.fullmatch(r"/class/(\d+)/calendar", p)
+        if m:
+            return self.class_calendar(u, int(m[1]), qs)
+        m = re.fullmatch(r"/class/(\d+)/discussion", p)
+        if m:
+            return self.class_discussion(u, int(m[1]), qs)
+        m = re.fullmatch(r"/class/(\d+)/analytics", p)
+        if m and is_staff(u):
+            return self.class_analytics(u, int(m[1]), qs)
+        m = re.fullmatch(r"/class/(\d+)/report", p)
+        if m and is_staff(u):
+            return self.class_reports(u, int(m[1]), qs)
+        m = re.fullmatch(r"/class/(\d+)/report/(\d+)", p)
+        if m:
+            return self.class_report(u, int(m[1]), int(m[2]), qs)
+        m = re.fullmatch(r"/class/(\d+)/settings", p)
+        if m and is_staff(u):
+            return self.class_settings(u, int(m[1]), qs)
         m = re.fullmatch(r"/item/(\d+)", p)
         if m:
             return self.itempage(u, int(m[1]), qs)
@@ -799,11 +951,12 @@ class H(BaseHTTPRequestHandler):
                 if not member(c, u, r["id"]):
                     continue
                 mgr = (f'<div class="row" style="margin-top:8px">'
-                       f'<a href="/class/{r["id"]}/gradebook">តារាងពិន្ទុ</a>'
-                       f'<a href="/class/{r["id"]}/attendance">វត្តមាន</a>'
-                       f'<a href="/class/{r["id"]}/edit">កែឈ្មោះ</a>'
+                       f'<a href="/class/{r["id"]}/gradebook">📊 ពិន្ទុ</a>'
+                       f'<a href="/class/{r["id"]}/attendance">✅ វត្តមាន</a>'
+                       f'<a href="/class/{r["id"]}/students">👥 សិស្ស</a>'
+                       f'<a href="/class/{r["id"]}/edit">កែ</a>'
                        f'<form method="post" action="/class/{r["id"]}/delete" style="display:inline" '
-                       f'onsubmit="return confirm(\'លុបថ្នាក់នេះ?\');">'
+                       f'onsubmit="return confirm(\'លុបថ្នាក់នេះ? ធាតុ {r["k"]} និងសិស្ស {r["n"]} នឹងបាត់!\');">'
                        f'{csrf_field(u)}<button class="danger sm">លុប</button></form></div>')
                 cards += (f'<div class="card"><a href="/class/{r["id"]}" style="text-decoration:none;color:inherit">'
                           f'<b>{E(r["name"])}</b><br><span>សិស្ស {r["n"]} នាក់ · ធាតុ {r["k"]}</span></a>{mgr}</div>')
@@ -817,9 +970,11 @@ class H(BaseHTTPRequestHandler):
                 "select c.*,(select count(*) from items i where i.class_id=c.id and i.kind!='lesson' and (i.due='' or i.due>=?) "
                 "and not exists(select 1 from subs s where s.item_id=i.id and s.student_id=?)) todo "
                 "from classes c join enroll e on e.class_id=c.id where e.student_id=? order by c.name", (now(), u["id"], u["id"])).fetchall()
-            cards = "".join(f'<div class="card"><a href="/class/{r["id"]}" style="text-decoration:none;color:inherit">'
-                            f'<b>{E(r["name"])}</b><span>កិច្ចការត្រូវធ្វើ៖ {r["todo"]}</span></a>'
-                            f'<div class="row"><a href="/class/{r["id"]}/attendance">វត្តមានរបស់ខ្ញុំ</a></div></div>' for r in rows)
+            cards = "".join(
+                f'<div class="card"><a href="/class/{r["id"]}" style="text-decoration:none;color:inherit">'
+                f'<b>{E(r["name"])}</b><span>កិច្ចការត្រូវធ្វើ៖ {r["todo"]}</span></a>'
+                f'<div class="row"><a href="/class/{r["id"]}/attendance">វត្តមានរបស់ខ្ញុំ</a>'
+                f'<a href="/class/{r["id"]}/discussion">ពិភាក្សា</a></div></div>' for r in rows)
             anns = c.execute(
                 "select a.*,cl.name cname from announcements a left join classes cl on cl.id=a.class_id "
                 "where a.class_id=0 or a.class_id in (select class_id from enroll where student_id=?) "
@@ -829,6 +984,7 @@ class H(BaseHTTPRequestHandler):
                 f'<span class="mu">({nice(a["at"])})</span><div style="margin-top:6px">{E(a["body"]).replace(chr(10), "<br>")}</div></div>'
                 for a in anns)
             body = ('<h1>ថ្នាក់រៀនរបស់ខ្ញុំ</h1>' + (f'<div class="grid">{cards}</div>' if cards else '<p>អ្នកមិនទាន់មានថ្នាក់រៀនទេ។</p>'))
+            body += (f'<div class="box"><b>មានកូដថ្នាក់ពីគ្រូ?</b> <a href="/join">ចូលថ្នាក់ដោយប្រើកូដ</a></div>')
             if ann_html:
                 body += f'<h2>សេចក្តីជូនដំណឹងថ្មីៗ</h2>{ann_html}'
         c.close()
@@ -847,28 +1003,20 @@ class H(BaseHTTPRequestHandler):
             (u["id"], u["id"], u["id"])).fetchall()
         c.close()
         now_s = now()
-        pending = []
-        done = []
+        pending, done = [], []
         for r in rows:
-            if r["kind"] == "quiz":
-                submitted = bool(r["qsub"])
-            else:
-                submitted = bool(r["sat"])
-            if submitted:
-                done.append(r)
-            else:
-                pending.append(r)
+            submitted = bool(r["qsub"]) if r["kind"] == "quiz" else bool(r["sat"])
+            (done if submitted else pending).append(r)
         def row_html(r):
             due = r["due"] or ""
             overdue = bool(due and now_s > due)
-            cls = "bad" if overdue else ""
             due_txt = nice(due) if due else '<span class="mu">គ្មានកំណត់</span>'
             if overdue:
                 due_txt += ' <span class="bad">(ហួសកំណត់)</span>'
             return (f'<tr><td><span class="tag">{KINDS[r["kind"]]}</span></td>'
                     f'<td><a href="/class/{r["class_id"]}">{E(r["cname"])}</a></td>'
                     f'<td><a href="/item/{r["id"]}">{E(r["title"])}</a></td>'
-                    f'<td class="{cls}">{due_txt}</td></tr>')
+                    f'<td class="{"bad" if overdue else ""}">{due_txt}</td></tr>')
         p_trs = "".join(row_html(r) for r in pending)
         d_trs = "".join(row_html(r) for r in done)
         body = (f'<h1>កិច្ចការ និងប្រតិទិនរបស់ខ្ញុំ</h1>'
@@ -954,7 +1102,7 @@ class H(BaseHTTPRequestHandler):
         body = (f'<h1>ការកំណត់ប្រព័ន្ធ</h1>'
                 f'<form class="box" method="post" action="/settings" style="max-width:520px">{csrf_field(u)}'
                 f'<label>ឈ្មោះសាលា / ប្រព័ន្ធ</label><input type="text" name="school_name" value="{E(vals.get("school_name",""))}" required>'
-                f'<label>តំណ Logo (URL រូបភាព https://...)</label><input type="url" name="school_logo" value="{E(vals.get("school_logo",""))}">'
+                f'<label>តំណ Logo</label><input type="url" name="school_logo" value="{E(vals.get("school_logo",""))}">'
                 f'<label>រយៈពេល Session (ថ្ងៃ)</label><input type="number" name="session_days" value="{E(vals.get("session_days","30"))}" min="1" max="365">'
                 f'<label>ទំហំឯកសារអតិបរមា (MB)</label><input type="number" name="max_mb" value="{E(vals.get("max_mb","25"))}" min="1" max="200">'
                 f'<button>រក្សាទុកការកំណត់</button></form>')
@@ -966,7 +1114,7 @@ class H(BaseHTTPRequestHandler):
         if not cl or not member(c, u, cid):
             c.close(); return self.err(u, "រកមិនឃើញថ្នាក់រៀននេះទេ។", 404)
         teachers = c.execute("select id,name from users where role in ('teacher','admin') order by name").fetchall()
-        opts = '<option value="0">គ្មានគ្រូបន្ទុកជាក់លាក់ (គ្រូទាំងអស់មើលបាន)</option>' + "".join(
+        opts = '<option value="0">គ្មានគ្រូបន្ទុកជាក់លាក់</option>' + "".join(
             f'<option value="{t["id"]}"{" selected" if cl["teacher_id"] == t["id"] else ""}>{E(t["name"])}</option>' for t in teachers)
         c.close()
         body = (f'<p><a href="/">&larr; ត្រឡប់ទៅថ្នាក់ទាំងអស់</a></p><h1>កែឈ្មោះថ្នាក់រៀន</h1>'
@@ -1031,23 +1179,42 @@ class H(BaseHTTPRequestHandler):
         if not member(c, u, cid):
             c.close(); return self.err(u, "រកមិនឃើញថ្នាក់រៀននេះទេ។", 404)
         cl = c.execute("select * from classes where id=?", (cid,)).fetchone()
-        all_classes = c.execute("select * from classes order by name").fetchall()
-        items = c.execute(
-            "select i.*,s.id sid,s.late,s.score,(select count(*) from subs where item_id=i.id) nsub,"
-            "(select 1 from item_views v where v.item_id=i.id and v.student_id=?) viewed "
-            "from items i left join subs s on s.item_id=i.id and s.student_id=? where i.class_id=? order by i.id desc",
-            (u["id"], u["id"], cid)).fetchall()
-        n = c.execute("select count(*) from enroll where class_id=?", (cid,)).fetchone()[0]
         T = can_manage_class(c, u, cid)
-        copy_opts = "".join(f'<option value="{k["id"]}"{" selected" if k["id"] == cid else ""}>{E(k["name"])}</option>'
-                            for k in all_classes if T and member(c, u, k["id"]))
+        tab = (qs.get("tab", [""])[0] or "").strip()
+        if tab and tab not in ("lesson", "homework", "exam", "quiz"):
+            tab = ""
+        all_classes = [k for k in c.execute("select * from classes order by name").fetchall() if member(c, u, k["id"])]
+        item_sql = ("select i.*,s.id sid,s.late,s.score,"
+                    "(select count(*) from subs where item_id=i.id) nsub,"
+                    "(select count(*) from quiz_attempts where item_id=i.id and submitted_at<>'') nquiz,"
+                    "(select count(*) from item_views where item_id=i.id) nview,"
+                    "(select 1 from item_views v where v.item_id=i.id and v.student_id=?) viewed "
+                    "from items i left join subs s on s.item_id=i.id and s.student_id=? "
+                    "where i.class_id=?")
+        params = [u["id"], u["id"], cid]
+        if tab:
+            item_sql += " and i.kind=?"
+            params.append(tab)
+        item_sql += " order by i.pinned desc, i.id desc"
+        items = c.execute(item_sql, params).fetchall()
+        n = c.execute("select count(*) from enroll where class_id=?", (cid,)).fetchone()[0]
         trs = ""
         for i in items:
             dl = ("កំណត់៖ " if i["kind"] in ("homework", "quiz") else "បិទ៖ ") + nice(i["due"]) if i["due"] else ""
             lock_note = ' <span class="warn-txt">(បិទ)</span>' if not i["submissions_open"] and i["kind"] != "lesson" else ""
-            last = (f'ផ្ញើ {i["nsub"]} / {n} នាក់{lock_note}' if T and i["kind"] != "lesson"
-                    else (status(i, i["max_score"]) + lock_note if i["kind"] != "lesson" else ""))
-            new_badge = '<span class="badge-new">ថ្មី</span>' if (not T and not i["viewed"]) else ""
+            if i["kind"] == "lesson":
+                if T:
+                    last = f'អាន {i["nview"]} / {n} នាក់'
+                else:
+                    last = '<span class="ok">បានអាន</span>' if i["viewed"] else '<span class="mu">មិនទាន់អាន</span>'
+            elif i["kind"] == "quiz":
+                last = (f'ធ្វើ {i["nquiz"]} / {n} នាក់{lock_note}' if T
+                        else (status(i, i["max_score"]) + lock_note))
+            else:
+                last = (f'ផ្ញើ {i["nsub"]} / {n} នាក់{lock_note}' if T
+                        else (status(i, i["max_score"]) + lock_note))
+            new_badge = '<span class="badge-new">ថ្មី</span>' if (not T and not i["viewed"] and i["kind"] == "lesson") else ""
+            pin_badge = ' <span class="badge-pin">📌</span>' if i["pinned"] else ""
             actions = ""
             if T:
                 toggle_lbl = "បិទផ្ញើ" if i["submissions_open"] else "បើកផ្ញើ"
@@ -1055,28 +1222,46 @@ class H(BaseHTTPRequestHandler):
                 if i["kind"] != "lesson":
                     toggle_form = (f'<form method="post" action="/item/{i["id"]}/toggle_open" style="display:inline">'
                                    f'{csrf_field(u)}<button class="secondary sm">{toggle_lbl}</button></form>')
-                actions = (f'<td><div class="row"><a href="/item/{i["id"]}/edit">កែ</a>'
-                           f'<form method="post" action="/item/{i["id"]}/copy" style="display:inline">'
-                           f'{csrf_field(u)}<select name="target_cid" style="width:auto">{copy_opts}</select> <button class="secondary sm">ចម្លង</button></form>'
+                quiz_btn = f'<a href="/item/{i["id"]}/quiz_edit">សំណួរ</a>' if i["kind"] == "quiz" else ""
+                pin_lbl = "ដោះ Pin" if i["pinned"] else "Pin"
+                actions = (f'<td><div class="row"><a href="/item/{i["id"]}/edit">កែ</a>{quiz_btn}'
+                           f'<form method="post" action="/item/{i["id"]}/pin" style="display:inline">'
+                           f'{csrf_field(u)}<button class="secondary sm">{pin_lbl}</button></form>'
                            f'{toggle_form}'
                            f'<form method="post" action="/item/{i["id"]}/delete" style="display:inline" '
                            f'onsubmit="return confirm(\'លុបធាតុនេះ?\');">'
                            f'{csrf_field(u)}<button class="danger sm">លុប</button></form></div></td>')
             trs += (f'<tr><td><span class="tag">{KINDS[i["kind"]]}</span></td>'
-                    f'<td><a href="/item/{i["id"]}">{E(i["title"])}</a>{new_badge}</td>'
+                    f'<td><a href="/item/{i["id"]}">{E(i["title"])}</a>{pin_badge}{new_badge}</td>'
                     f'<td>{dl}</td><td>{last}</td>{actions}</tr>')
         hdr_act = "<th>សកម្មភាព</th>" if T else ""
-        body = f'<p><a href="/">&larr; ថ្នាក់ទាំងអស់</a></p><h1>{E(cl["name"])}</h1>'
-        if T:
-            body += (f'<div class="row" style="margin-bottom:12px">'
-                     f'<a href="/class/{cid}/gradebook">📊 តារាងពិន្ទុរួម</a>'
-                     f'<a href="/class/{cid}/attendance">✅ វត្តមាន</a></div>')
+        body = (f'<p><a href="/">&larr; ថ្នាក់ទាំងអស់</a></p>'
+                f'<h1>{E(cl["name"])}</h1>'
+                f'{class_tabs(cid, tab or "all", T)}')
+        # Today info
+        twd = today_wd()
+        tiso = today_iso()
+        today_slots = c.execute(
+            "select * from class_timetable where class_id=? and day_idx=? order by start_time", (cid, twd)).fetchall()
+        today_due = c.execute(
+            "select id,title,kind,due from items where class_id=? and due like ? order by due", (cid, tiso + "%")).fetchall()
+        if today_slots or today_due:
+            t_html = '<div class="box" style="border-left:4px solid var(--a)">'
+            t_html += f'<b>ថ្ងៃនេះ ({E(tiso)} · {WEEKDAYS_KM[twd]})</b>'
+            if today_slots:
+                t_html += '<div style="margin-top:6px"><b>ម៉ោងរៀន៖</b> '
+                t_html += " · ".join(f'{E(s["start_time"])}-{E(s["end_time"])} {E(s["subject"])}' for s in today_slots)
+                t_html += '</div>'
+            if today_due:
+                t_html += '<div style="margin-top:6px"><b>កំណត់ថ្ងៃនេះ៖</b> '
+                t_html += " · ".join(f'<a href="/item/{d["id"]}">{E(d["title"])}</a>' for d in today_due)
+                t_html += '</div>'
+            t_html += '</div>'
+            body += t_html
         body += ('<div class="row" style="margin-bottom:10px">'
                  '<input type="text" id="item-search" placeholder="ស្វែងរក..." oninput="filterTable(\'item-search\',\'item-table\')"></div>')
         body += (f'<div class="tbl"><table id="item-table"><thead><tr><th>ប្រភេទ</th><th>ចំណងជើង</th><th>កាលបរិច្ឆេទ</th><th>ស្ថានភាព</th>{hdr_act}</tr></thead><tbody>{trs}</tbody></table></div>'
                  if trs else '<p>មិនទាន់មានការបង្ហោះអ្វីនៅឡើយទេ។</p>')
-        if not T:
-            body += f'<div class="row" style="margin-top:12px"><a href="/class/{cid}/attendance">មើលវត្តមានរបស់ខ្ញុំ</a></div>'
         if T:
             other_cls = "".join(
                 f'<label style="display:inline-block;margin-right:12px"><input type="checkbox" name="extra_c{k["id"]}"'
@@ -1093,10 +1278,12 @@ class H(BaseHTTPRequestHandler):
                      '<label>ម៉ោងបើក</label><input type="datetime-local" name="opens">'
                      '<label>កាលបរិច្ឆេទកំណត់</label><input type="datetime-local" name="due">'
                      '<label>ពិន្ទុអតិបរមា</label><input type="text" name="max_score" style="width:140px">'
-                     '<label>រយៈពេលប្រឡង Quiz (នាទី) — សម្រាប់ Quiz ប៉ុណ្ណោះ</label><input type="number" name="duration_min" value="30" min="1" max="300" style="width:140px">'
+                     '<label>រយៈពេលប្រឡង Quiz (នាទី)</label><input type="number" name="duration_min" value="30" min="1" max="300" style="width:140px">'
                      f'<label>ថ្នាក់ដែលត្រូវបង្ហោះ</label>{other_cls}'
                      '<label style="display:flex;align-items:center;gap:8px;margin-top:10px">'
                      '<input type="checkbox" name="allow_resubmit" value="1"> អនុញ្ញាតផ្ញើឡើងវិញ</label>'
+                     '<label style="display:flex;align-items:center;gap:8px;margin-top:8px">'
+                     '<input type="checkbox" name="pinned" value="1"> 📌 Pin ធាតុនេះ</label>'
                      '<br><button>បង្ហោះ</button></form>')
             body += (f'<h2>បង្ហោះសេចក្តីជូនដំណឹងថ្នាក់នេះ</h2>'
                      f'<form class="box" method="post" action="/announcements">{csrf_field(u)}'
@@ -1107,70 +1294,119 @@ class H(BaseHTTPRequestHandler):
         c.close()
         self.send(200, page(cl["name"], body, u, qs))
 
-    def gradebook_page(self, u, cid, qs):
+    def class_students(self, u, cid, qs):
         c = db()
         if not can_manage_class(c, u, cid):
             c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
         cl = c.execute("select * from classes where id=?", (cid,)).fetchone()
-        items = c.execute("select * from items where class_id=? and kind!='lesson' order by id asc", (cid,)).fetchall()
-        students = c.execute(
-            "select u.id,u.name from users u join enroll e on e.student_id=u.id "
+        enrolled = c.execute(
+            "select u.id,u.name,u.username from users u join enroll e on e.student_id=u.id "
             "where e.class_id=? order by u.name", (cid,)).fetchall()
-        subs = {}
-        for s in c.execute(
-            "select s.student_id,s.item_id,s.score from subs s join items i on i.id=s.item_id where i.class_id=?", (cid,)).fetchall():
-            subs[(s["student_id"], s["item_id"])] = s["score"]
+        enrolled_ids = {r["id"] for r in enrolled}
+        all_students = c.execute("select id,name,username from users where role='student' order by name").fetchall()
+        not_in = [s for s in all_students if s["id"] not in enrolled_ids]
         c.close()
-        ths = "".join(f'<th>{E(i["title"])}<br><span class="mu" style="font-weight:400">({E(i["max_score"] or "-")})</span></th>' for i in items)
+        enr_trs = ""
+        for r in enrolled:
+            enr_trs += (f'<tr><td>{E(r["name"])}</td><td>{E(r["username"])}</td><td>'
+                        f'<form method="post" action="/class/{cid}/students/remove" style="display:inline" '
+                        f'onsubmit="return confirm(\'ដកសិស្សនេះចេញពីថ្នាក់?\');">{csrf_field(u)}'
+                        f'<input type="hidden" name="student_id" value="{r["id"]}">'
+                        f'<button class="danger sm">ដកចេញ</button></form></td></tr>')
+        add_opts = "".join(
+            f'<label style="display:inline-block;margin-right:14px">'
+            f'<input type="checkbox" name="student_id" value="{s["id"]}"> {E(s["name"])} ({E(s["username"])})</label>'
+            for s in not_in)
+        add_form = (f'<form class="box" method="post" action="/class/{cid}/students/add">{csrf_field(u)}'
+                    f'<b>បន្ថែមសិស្សដែលមានស្រាប់</b>'
+                    f'<div style="margin:10px 0">{add_opts or "<span class=mu>គ្រប់សិស្សបានចូលរួមហើយ។</span>"}</div>'
+                    f'<button>បន្ថែមសិស្សដែលបានជ្រើស</button></form>')
+        new_form = (f'<form class="box" method="post" action="/class/{cid}/students/new">{csrf_field(u)}'
+                    f'<b>បង្កើតសិស្សថ្មី + ចូលថ្នាក់នេះភ្លាម</b>'
+                    f'<label>ឈ្មោះពេញ</label><input type="text" name="name" required>'
+                    f'<label>ឈ្មោះអ្នកប្រើ</label><input type="text" name="username" required>'
+                    f'<label>ពាក្យសម្ងាត់ (យ៉ាងតិច ៨ តួ)</label><input type="text" name="password" required>'
+                    f'<button>បង្កើត និងចូលថ្នាក់</button></form>')
+        import_form = (f'<form class="box" method="post" action="/class/{cid}/students/import">{csrf_field(u)}'
+                       f'<b>នាំចូលសិស្សជាក្រុម (ឈ្មោះ, username, password)</b>'
+                       f'<textarea name="bulk_lines" placeholder="សុខ ចាន់ណា, chantha01, Pass1234\nលី សានា, sana02, Pass1234"></textarea>'
+                       f'<button>នាំចូលសិស្ស</button></form>')
+        body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
+                f'<h1>សិស្សក្នុងថ្នាក់ — {E(cl["name"])}</h1>'
+                f'{class_tabs(cid, "students", True)}'
+                f'<h2>បញ្ជីសិស្ស ({len(enrolled)} នាក់)</h2>'
+                f'<div class="tbl"><table><thead><tr><th>ឈ្មោះ</th><th>Username</th><th>សកម្មភាព</th></tr></thead>'
+                f'<tbody>{enr_trs or "<tr><td colspan=3 class=mu>មិនទាន់មានសិស្ស</td></tr>"}</tbody></table></div>'
+                f'{add_form}{new_form}{import_form}')
+        self.send(200, page("សិស្សក្នុងថ្នាក់", body, u, qs))
+
+    def gradebook_page(self, u, cid, qs):
+        c = db()
+        if not can_manage_class(c, u, cid):
+            c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
+        cl, items, students, rows = class_grades(c, cid)
+        # Fetch sub ids for inline edit
+        sub_ids = {}
+        for s in c.execute(
+            "select s.id,s.student_id,s.item_id from subs s join items i on i.id=s.item_id where i.class_id=?", (cid,)).fetchall():
+            sub_ids[(s["student_id"], s["item_id"])] = s["id"]
+        c.close()
+        use_w = (to_float(cl["w_homework"]) + to_float(cl["w_quiz"]) + to_float(cl["w_exam"])) > 0
+        w_info = ""
+        if use_w:
+            w_info = (f'<div class="box" style="border-left:4px solid var(--a)">'
+                      f'<b>ទម្ងន់ពិន្ទុ៖</b> កិច្ចការផ្ទះ {cl["w_homework"]:g} · Quiz {cl["w_quiz"]:g} · ប្រឡង {cl["w_exam"]:g} '
+                      f'<span class="mu">(សរុប {to_float(cl["w_homework"])+to_float(cl["w_quiz"])+to_float(cl["w_exam"]):g})</span></div>')
+        ths = ""
+        for i in items:
+            q = ' <span class="tag">Quiz</span>' if i["kind"] == "quiz" else ""
+            ths += f'<th>{E(i["title"])}{q}<br><span class="mu" style="font-weight:400">({E(i["max_score"] or "-")})</span></th>'
         trs = ""
-        for st in students:
+        for st in rows:
             tds = ""
-            tot = 0.0
-            mx_tot = 0.0
             for i in items:
-                sc = (subs.get((st["id"], i["id"])) or "").strip()
-                tds += f'<td>{E(sc) if sc else "-"}</td>'
-                if sc:
-                    tot += to_float(sc, 0)
-                    mx_tot += to_float(i["max_score"], 0)
-            avg = f"{tot:g}" + (f" / {mx_tot:g} ({tot/mx_tot*100:.1f}%)" if mx_tot > 0 else "")
-            trs += f'<tr><td><b>{E(st["name"])}</b></td>{tds}<td class="gb-tot">{E(avg)}</td></tr>'
+                sc = (st["scores"].get(i["id"]) or "").strip()
+                sid_sub = sub_ids.get((st["id"], i["id"]))
+                if i["kind"] == "quiz":
+                    tds += f'<td>{E(sc) if sc else "-"}</td>'
+                elif sid_sub:
+                    tds += (f'<td><input type="text" name="sc_{sid_sub}" value="{E(sc)}" '
+                            f'style="width:60px" placeholder="-"></td>')
+                else:
+                    tds += f'<td class="mu">-</td>'
+            avg_txt = f"{st['avg']:.1f}%" if st["avg"] is not None else "-"
+            letter = st["letter"]
+            rank_txt = f"#{st['rank']}" if st["rank"] else "-"
+            trs += (f'<tr><td><b>{E(st["name"])}</b></td>{tds}'
+                    f'<td class="gb-tot">{E(avg_txt)}</td><td class="gb-tot">{E(letter) or "-"}</td>'
+                    f'<td class="gb-tot">{E(rank_txt)}</td></tr>')
         body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
                 f'<div class="row" style="justify-content:space-between">'
                 f'<h1>តារាងពិន្ទុរួម — {E(cl["name"])}</h1>'
-                f'<a href="/class/{cid}/gradebook.csv">ទាញយក CSV (Excel)</a></div>'
-                f'<div class="tbl"><table><thead><tr><th>សិស្ស</th>{ths}<th>ពិន្ទុសរុប / មធ្យម</th></tr></thead>'
-                f'<tbody>{trs or "<tr><td colspan=99 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>')
+                f'<a href="/class/{cid}/gradebook.csv">ទាញយក CSV</a></div>'
+                f'{class_tabs(cid, "gradebook", True)}'
+                f'{w_info}'
+                f'<form method="post" action="/class/{cid}/gradebook/save">{csrf_field(u)}'
+                f'<div class="tbl"><table><thead><tr><th>សិស្ស</th>{ths}<th>មធ្យម</th><th>និទ្ទេស</th><th>ចំណាត់ថ្នាក់</th></tr></thead>'
+                f'<tbody>{trs or "<tr><td colspan=99 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>'
+                f'<button>រក្សាទុកពិន្ទុទាំងអស់</button></form>'
+                f'<p class="mu">ចំណាំ៖ Quiz ដាក់ពិន្ទុស្វ័យប្រវត្តិ (កែមិនបានទេ)។ '
+                f'ប្រអប់ទទេ = មិនទាន់ដាក់ពិន្ទុ។</p>')
         self.send(200, page("តារាងពិន្ទុរួម", body, u, qs))
 
     def export_gradebook_csv(self, u, cid):
         c = db()
         if not can_manage_class(c, u, cid):
             c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
-        items = c.execute("select * from items where class_id=? and kind!='lesson' order by id asc", (cid,)).fetchall()
-        students = c.execute(
-            "select u.id,u.name from users u join enroll e on e.student_id=u.id "
-            "where e.class_id=? order by u.name", (cid,)).fetchall()
-        subs = {}
-        for s in c.execute(
-            "select s.student_id,s.item_id,s.score from subs s join items i on i.id=s.item_id where i.class_id=?", (cid,)).fetchall():
-            subs[(s["student_id"], s["item_id"])] = s["score"]
+        cl, items, students, rows = class_grades(c, cid)
         c.close()
         buf = io.StringIO()
         w = csv.writer(buf)
-        w.writerow(["Student"] + [f'{i["title"]} ({i["max_score"] or ""})' for i in items] + ["Total", "MaxTotal", "Average(%)"])
-        for st in students:
-            row = [csv_safe(st["name"])]
-            tot = 0.0
-            mx_tot = 0.0
-            for i in items:
-                sc = (subs.get((st["id"], i["id"])) or "").strip()
-                row.append(csv_safe(sc))
-                if sc:
-                    tot += to_float(sc, 0)
-                    mx_tot += to_float(i["max_score"], 0)
-            avg = f"{tot/mx_tot*100:.1f}" if mx_tot > 0 else ""
-            row += [f"{tot:g}", f"{mx_tot:g}", avg]
+        w.writerow(["Student"] + [f'{i["title"]} ({i["max_score"] or ""})' for i in items] + ["Avg(%)", "Letter", "Rank"])
+        for st in rows:
+            row = [csv_safe(st["name"])] + [csv_safe((st["scores"].get(i["id"]) or "")) for i in items]
+            row += [f"{st['avg']:.1f}" if st["avg"] is not None else "",
+                    st["letter"], st["rank"] or ""]
             w.writerow(row)
         self.send(200, "\ufeff" + buf.getvalue(), "text/csv; charset=utf-8",
                   [("Content-Disposition", f'attachment; filename="gradebook_class_{cid}.csv"')])
@@ -1181,9 +1417,9 @@ class H(BaseHTTPRequestHandler):
             c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
         cl = c.execute("select * from classes where id=?", (cid,)).fetchone()
         T = can_manage_class(c, u, cid)
-        date_q = (qs.get("date", [now()[:10]])[0] or now()[:10])
+        date_q = (qs.get("date", [today_iso()])[0] or today_iso())
         if not valid_date(date_q):
-            date_q = now()[:10]
+            date_q = today_iso()
         if T:
             students = c.execute(
                 "select u.id,u.name from users u join enroll e on e.student_id=u.id "
@@ -1200,15 +1436,45 @@ class H(BaseHTTPRequestHandler):
                     for k, v in [("present", "មានវត្តមាន"), ("absent", "អវត្តមាន"), ("late", "មកយឺត"), ("excused", "សុំច្បាប់")])
                 trs += (f'<tr><td>{E(st["name"])}</td><td><select name="st_{st["id"]}" style="width:auto">{opts}</select></td>'
                         f'<td><input type="text" name="note_{st["id"]}" value="{E(note)}" placeholder="កំណត់សម្គាល់"></td></tr>')
+            # Summary
+            summary_rows = c.execute(
+                "select u.id,u.name,"
+                "sum(case when a.status='present' then 1 else 0 end) p,"
+                "sum(case when a.status='late' then 1 else 0 end) l,"
+                "sum(case when a.status='excused' then 1 else 0 end) e,"
+                "sum(case when a.status='absent' then 1 else 0 end) ab,"
+                "count(a.id) total "
+                "from users u join enroll en on en.student_id=u.id "
+                "left join attendance a on a.student_id=u.id and a.class_id=? "
+                "where en.class_id=? group by u.id order by u.name", (cid, cid)).fetchall()
+            sum_trs = ""
+            for r in summary_rows:
+                total = r["total"] or 0
+                attended = (r["p"] or 0) + (r["l"] or 0)
+                pct = (attended / total * 100) if total > 0 else None
+                pct_cls = "bad" if (pct is not None and pct < 80) else "ok"
+                pct_txt = f'<span class="{pct_cls}">{pct:.1f}%</span>' if pct is not None else "-"
+                sum_trs += (f'<tr><td>{E(r["name"])}</td><td>{r["p"] or 0}</td><td>{r["l"] or 0}</td>'
+                            f'<td>{r["e"] or 0}</td><td>{r["ab"] or 0}</td><td>{total}</td><td>{pct_txt}</td></tr>')
             body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
                     f'<h1>វត្តមាន — {E(cl["name"])}</h1>'
-                    f'<form class="row" method="get" action="/class/{cid}/attendance" style="margin-bottom:12px">'
+                    f'{class_tabs(cid, "attendance", True)}'
+                    f'<div class="row" style="justify-content:space-between;margin-bottom:12px">'
+                    f'<form class="row" method="get" action="/class/{cid}/attendance" style="margin:0">'
                     f'<label style="margin:0">ថ្ងៃទី៖</label><input type="date" name="date" value="{E(date_q)}" style="width:auto">'
                     f'<button class="secondary sm">បង្ហាញ</button></form>'
+                    f'<a href="/class/{cid}/attendance.csv">ទាញយក CSV</a></div>'
                     f'<form method="post" action="/class/{cid}/attendance">{csrf_field(u)}'
                     f'<input type="hidden" name="date" value="{E(date_q)}">'
+                    f'<div class="att-row-actions">'
+                    f'<button type="button" class="secondary sm" onclick="setAllAttendance(\'present\')">មានវត្តមានទាំងអស់</button>'
+                    f'<button type="button" class="secondary sm" onclick="setAllAttendance(\'absent\')">អវត្តមានទាំងអស់</button>'
+                    f'</div>'
                     f'<div class="tbl"><table><thead><tr><th>សិស្ស</th><th>ស្ថានភាព</th><th>កំណត់សម្គាល់</th></tr></thead><tbody>{trs}</tbody></table></div>'
-                    f'<button>រក្សាទុកវត្តមាន</button></form>')
+                    f'<button>រក្សាទុកវត្តមាន</button></form>'
+                    f'<h2>របាយការណ៍សង្ខេបវត្តមានសរុប</h2>'
+                    f'<div class="tbl"><table><thead><tr><th>សិស្ស</th><th>មាន</th><th>យឺត</th><th>សុំច្បាប់</th><th>អវត្តមាន</th><th>សរុប</th><th>%</th></tr></thead>'
+                    f'<tbody>{sum_trs or "<tr><td colspan=7 class=mu>មិនទាន់មានទិន្នន័យ</td></tr>"}</tbody></table></div>')
         else:
             rows = c.execute(
                 "select date,status,note from attendance where class_id=? and student_id=? order by date desc limit 60",
@@ -1216,9 +1482,334 @@ class H(BaseHTTPRequestHandler):
             trs = "".join(f'<tr><td>{nice(r["date"])}</td><td>{E(r["status"])}</td><td>{E(r["note"])}</td></tr>' for r in rows)
             body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
                     f'<h1>វត្តមានរបស់ខ្ញុំ — {E(cl["name"])}</h1>'
-                    f'<div class="tbl"><table><thead><tr><th>ថ្ងៃ</th><th>ស្ថានភាព</th><th>កំណត់សម្គាល់</th></tr></thead><tbody>{trs or "<tr><td colspan=3 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>')
+                    f'{class_tabs(cid, "attendance", False)}'
+                    f'<div class="tbl"><table><thead><tr><th>ថ្ងៃ</th><th>ស្ថានភាព</th><th>កំណត់សម្គាល់</th></tr></thead>'
+                    f'<tbody>{trs or "<tr><td colspan=3 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>')
         c.close()
         self.send(200, page("វត្តមាន", body, u, qs))
+
+    def attendance_csv(self, u, cid):
+        c = db()
+        if not can_manage_class(c, u, cid):
+            c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
+        rows = c.execute(
+            "select u.name, a.date, a.status, a.note from attendance a "
+            "join users u on u.id=a.student_id where a.class_id=? order by u.name, a.date", (cid,)).fetchall()
+        c.close()
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["Student", "Date", "Status", "Note"])
+        for r in rows:
+            w.writerow([csv_safe(r["name"]), r["date"], r["status"], csv_safe(r["note"])])
+        self.send(200, "\ufeff" + buf.getvalue(), "text/csv; charset=utf-8",
+                  [("Content-Disposition", f'attachment; filename="attendance_class_{cid}.csv"')])
+
+    def class_calendar(self, u, cid, qs):
+        c = db()
+        if not member(c, u, cid):
+            c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
+        cl = c.execute("select * from classes where id=?", (cid,)).fetchone()
+        T = can_manage_class(c, u, cid)
+        slots = c.execute(
+            "select * from class_timetable where class_id=? order by day_idx, start_time", (cid,)).fetchall()
+        by_day = {i: [] for i in range(7)}
+        for s in slots:
+            by_day[s["day_idx"]].append(s)
+        # Upcoming items (due within 14 days or no due)
+        cutoff = (datetime.now(TZ) + timedelta(days=14)).strftime("%Y-%m-%dT%H:%M")
+        upcoming = c.execute(
+            "select id,title,kind,due,opens from items where class_id=? and kind!='lesson' "
+            "and due<>'' and due>=? and due<=? order by due", (cid, now(), cutoff)).fetchall()
+        upcoming_html = ""
+        for it in upcoming:
+            kind_lbl = KINDS[it["kind"]]
+            upcoming_html += (f'<tr><td>{nice(it["due"])}</td><td><span class="tag">{kind_lbl}</span></td>'
+                              f'<td><a href="/item/{it["id"]}">{E(it["title"])}</a></td></tr>')
+        tt_html = ""
+        for d in range(7):
+            if by_day[d]:
+                tt_rows = "".join(
+                    f'<tr><td>{E(s["start_time"])} - {E(s["end_time"])}</td><td>{E(s["subject"])}</td>'
+                    f'<td>{E(s["room"])}</td><td>'
+                    + (f'<form method="post" action="/class/{cid}/timetable/{s["id"]}/delete" style="display:inline">{csrf_field(u)}<button class="danger sm">លុប</button></form>' if T else '')
+                    + '</td></tr>' for s in by_day[d])
+                tt_html += (f'<h3 style="margin:16px 0 6px">{WEEKDAYS_KM[d]}</h3>'
+                            f'<div class="tbl"><table><thead><tr><th>ម៉ោង</th><th>មុខវិជ្ជា</th><th>បន្ទប់</th><th></th></tr></thead>'
+                            f'<tbody>{tt_rows}</tbody></table></div>')
+        add_form = ""
+        if T:
+            day_opts = "".join(f'<option value="{i}">{WEEKDAYS_KM[i]}</option>' for i in range(7))
+            add_form = (f'<form class="box" method="post" action="/class/{cid}/timetable/add">{csrf_field(u)}'
+                        f'<b>បន្ថែមម៉ោងរៀន</b>'
+                        f'<label>ថ្ងៃ</label><select name="day_idx">{day_opts}</select>'
+                        f'<label>ម៉ោងចាប់ផ្តើម (HH:MM)</label><input type="text" name="start_time" placeholder="08:00" required>'
+                        f'<label>ម៉ោងបញ្ចប់</label><input type="text" name="end_time" placeholder="09:30" required>'
+                        f'<label>មុខវិជ្ជា</label><input type="text" name="subject" required>'
+                        f'<label>បន្ទប់ (ជម្រើស)</label><input type="text" name="room">'
+                        f'<button>បន្ថែម</button></form>')
+        body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
+                f'<h1>ប្រតិទិន និងកាលវិភាគ — {E(cl["name"])}</h1>'
+                f'{class_tabs(cid, "calendar", T)}'
+                f'<h2>កំណត់ជិតដល់ (14 ថ្ងៃ)</h2>'
+                + (f'<div class="tbl"><table><thead><tr><th>កំណត់</th><th>ប្រភេទ</th><th>ចំណងជើង</th></tr></thead>'
+                   f'<tbody>{upcoming_html}</tbody></table></div>'
+                   if upcoming_html else '<p class="mu">គ្មានកំណត់ក្នុង 14 ថ្ងៃខាងមុខទេ។</p>')
+                + f'<h2>កាលវិភាគប្រចាំសប្តាហ៍</h2>'
+                + (tt_html or '<p class="mu">មិនទាន់មានកាលវិភាគទេ។</p>')
+                + add_form)
+        c.close()
+        self.send(200, page("ប្រតិទិន", body, u, qs))
+
+    def class_discussion(self, u, cid, qs):
+        c = db()
+        if not member(c, u, cid):
+            c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
+        cl = c.execute("select * from classes where id=?", (cid,)).fetchone()
+        T = can_manage_class(c, u, cid)
+        posts = c.execute(
+            "select p.*,us.name uname from class_posts p join users us on us.id=p.user_id "
+            "where p.class_id=? order by p.pinned desc, p.id desc", (cid,)).fetchall()
+        html_posts = ""
+        for p in posts:
+            replies = c.execute(
+                "select r.*,us.name uname from class_post_replies r join users us on us.id=r.user_id "
+                "where r.post_id=? order by r.id asc", (p["id"],)).fetchall()
+            replies_html = "".join(
+                f'<div class="post-reply"><b>{E(r["uname"])}</b> <span class="mu">({nice(r["at"])})</span>'
+                f'<div>{E(r["body"]).replace(chr(10), "<br>")}</div></div>' for r in replies)
+            pin_lbl = "ដោះ Pin" if p["pinned"] else "Pin"
+            lock_lbl = "ដោះ Lock" if p["locked"] else "Lock"
+            controls = ""
+            if T or p["user_id"] == u["id"]:
+                controls += (f'<form method="post" action="/class/{cid}/discussion/{p["id"]}/delete" style="display:inline" '
+                             f'onsubmit="return confirm(\'លុបប្រកាសនេះ?\');">{csrf_field(u)}'
+                             f'<button class="danger sm">លុប</button></form>')
+            if T:
+                controls += (f'<form method="post" action="/class/{cid}/discussion/{p["id"]}/pin" style="display:inline">'
+                             f'{csrf_field(u)}<button class="secondary sm">{pin_lbl}</button></form>'
+                             f'<form method="post" action="/class/{cid}/discussion/{p["id"]}/lock" style="display:inline">'
+                             f'{csrf_field(u)}<button class="secondary sm">{lock_lbl}</button></form>')
+            reply_form = ""
+            if not p["locked"]:
+                reply_form = (f'<form method="post" action="/class/{cid}/discussion/{p["id"]}/reply" style="margin-top:8px">{csrf_field(u)}'
+                              f'<textarea name="body" placeholder="ឆ្លើយតប..." required style="min-height:50px"></textarea>'
+                              f'<button class="secondary sm">ឆ្លើយតប</button></form>')
+            pin_badge = ' 📌' if p["pinned"] else ''
+            lock_badge = ' 🔒' if p["locked"] else ''
+            html_posts += (f'<div class="post-item">'
+                           f'<div class="row" style="justify-content:space-between">'
+                           f'<div><b>{E(p["uname"])}</b> <span class="mu">({nice(p["at"])})</span>{pin_badge}{lock_badge}</div>'
+                           f'<div class="row">{controls}</div></div>'
+                           f'<div style="margin-top:6px">{E(p["body"]).replace(chr(10), "<br>")}</div>'
+                           f'{replies_html}{reply_form}</div>')
+        new_form = (f'<form class="box" method="post" action="/class/{cid}/discussion/new">{csrf_field(u)}'
+                    f'<b>សរសេរប្រកាសថ្មី</b>'
+                    f'<textarea name="body" required placeholder="សរសេរសំណួរ ឬមតិយោបល់..."></textarea>'
+                    f'<button>ផ្សាយ</button></form>')
+        body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
+                f'<h1>ពិភាក្សាថ្នាក់ — {E(cl["name"])}</h1>'
+                f'{class_tabs(cid, "discussion", T)}'
+                f'{new_form}'
+                f'<div class="box">{html_posts or "<p class=mu>មិនទាន់មានប្រកាសទេ។</p>"}</div>')
+        c.close()
+        self.send(200, page("ពិភាក្សា", body, u, qs))
+
+    def class_reports(self, u, cid, qs):
+        c = db()
+        if not can_manage_class(c, u, cid):
+            c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
+        cl, items, students, rows = class_grades(c, cid)
+        c.close()
+        trs = "".join(
+            f'<tr><td><a href="/class/{cid}/report/{st["id"]}">{E(st["name"])}</a></td>'
+            f'<td>{f"{st[\"avg\"]:.1f}%" if st["avg"] is not None else "-"}</td>'
+            f'<td>{E(st["letter"]) or "-"}</td><td>{st["rank"] or "-"}</td></tr>' for st in rows)
+        body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
+                f'<h1>ព្រឹត្តិបត្រពិន្ទុ — {E(cl["name"])}</h1>'
+                f'{class_tabs(cid, "reports", True)}'
+                f'<div class="tbl"><table><thead><tr><th>សិស្ស</th><th>មធ្យម</th><th>និទ្ទេស</th><th>ចំណាត់ថ្នាក់</th></tr></thead>'
+                f'<tbody>{trs or "<tr><td colspan=4 class=mu>មិនមានសិស្ស</td></tr>"}</tbody></table></div>')
+        self.send(200, page("ព្រឹត្តិបត្រ", body, u, qs))
+
+    def class_report(self, u, cid, sid, qs):
+        c = db()
+        if not member(c, u, cid):
+            c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
+        T = can_manage_class(c, u, cid)
+        if not T and u["id"] != sid:
+            c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
+        cl, items, students, rows = class_grades(c, cid)
+        st = next((r for r in rows if r["id"] == sid), None)
+        if not st:
+            c.close(); return self.err(u, "រកមិនឃើញសិស្ស។", 404)
+        # Attendance summary for this student
+        att_rows = c.execute(
+            "select status,count(*) cnt from attendance where class_id=? and student_id=? group by status",
+            (cid, sid)).fetchall()
+        att_counts = {r["status"]: r["cnt"] for r in att_rows}
+        att_total = sum(att_counts.values())
+        att_pct = ((att_counts.get("present", 0) + att_counts.get("late", 0)) / att_total * 100) if att_total else None
+        note_row = c.execute("select * from report_notes where class_id=? and student_id=?", (cid, sid)).fetchone()
+        note = note_row["body"] if note_row else ""
+        c.close()
+        item_rows = ""
+        for it in items:
+            sc = (st["scores"].get(it["id"]) or "").strip()
+            mx = it["max_score"] or ""
+            pct = ""
+            if sc and to_float(mx, 0) > 0:
+                pct = f"{to_float(sc, 0)/to_float(mx, 0)*100:.1f}%"
+            item_rows += (f'<tr><td>{E(it["title"])}</td><td><span class="tag">{KINDS[it["kind"]]}</span></td>'
+                          f'<td>{E(sc) or "-"}</td><td>{E(mx) or "-"}</td><td>{E(pct) or "-"}</td></tr>')
+        avg_txt = f"{st['avg']:.1f}%" if st["avg"] is not None else "-"
+        body = (f'<div class="no-print"><p><a href="/class/{cid}/report">&larr; ត្រឡប់</a> · '
+                f'<button type="button" class="secondary sm" onclick="window.print()">🖨️ បោះពុម្ព</button></p></div>'
+                f'<div class="box"><h1>ព្រឹត្តិបត្រពិន្ទុ</h1>'
+                f'<p><b>សិស្ស៖</b> {E(st["name"])}</p>'
+                f'<p><b>ថ្នាក់៖</b> {E(cl["name"])} · <b>កាលបរិច្ឆេទ៖</b> {E(today_iso())}</p></div>'
+                f'<div class="tbl"><table><thead><tr><th>ធាតុ</th><th>ប្រភេទ</th><th>ពិន្ទុ</th><th>អតិបរមា</th><th>%</th></tr></thead>'
+                f'<tbody>{item_rows or "<tr><td colspan=5 class=mu>គ្មានធាតុ</td></tr>"}</tbody></table></div>'
+                f'<div class="box"><b>មធ្យមភាគទម្ងន់៖</b> {E(avg_txt)} · '
+                f'<b>និទ្ទេស៖</b> {E(st["letter"]) or "-"} · '
+                f'<b>ចំណាត់ថ្នាក់៖</b> #{st["rank"] or "-"} / {len(rows)}</div>'
+                f'<div class="box"><b>វត្តមាន៖</b> មាន {(att_counts.get("present",0))} · យឺត {(att_counts.get("late",0))} · '
+                f'សុំច្បាប់ {(att_counts.get("excused",0))} · អវត្តមាន {(att_counts.get("absent",0))}'
+                f' {f"· <b>{att_pct:.1f}%</b>" if att_pct is not None else ""}</div>'
+                + (f'<div class="box"><b>មតិយោបល់គ្រូ៖</b><br>{E(note).replace(chr(10), "<br>")}</div>' if note else ''))
+        if T:
+            body += (f'<form class="box no-print" method="post" action="/class/{cid}/report/{sid}/note">{csrf_field(u)}'
+                     f'<b>កែមតិយោបល់គ្រូ</b>'
+                     f'<textarea name="body" placeholder="សរសេរមតិយោបល់គ្រូ...">{E(note)}</textarea>'
+                     f'<button>រក្សាទុកមតិ</button></form>')
+        self.send(200, page("ព្រឹត្តិបត្រពិន្ទុ", body, u, qs))
+
+    def class_analytics(self, u, cid, qs):
+        c = db()
+        if not can_manage_class(c, u, cid):
+            c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
+        cl = c.execute("select * from classes where id=?", (cid,)).fetchone()
+        n_stu = c.execute("select count(*) from enroll where class_id=?", (cid,)).fetchone()[0]
+        items = c.execute("select * from items where class_id=? and kind in ('homework','exam','quiz') order by id", (cid,)).fetchall()
+        item_stats = []
+        for it in items:
+            if it["kind"] == "quiz":
+                n_sub = c.execute("select count(*) from quiz_attempts where item_id=? and submitted_at<>''", (it["id"],)).fetchone()[0]
+                avg_sc = c.execute("select avg(score) from quiz_attempts where item_id=? and submitted_at<>''", (it["id"],)).fetchone()[0]
+            else:
+                n_sub = c.execute("select count(*) from subs where item_id=?", (it["id"],)).fetchone()[0]
+                avg_sc = c.execute("select avg(cast(score as real)) from subs where item_id=? and score<>'' and score is not null", (it["id"],)).fetchone()[0]
+            rate = (n_sub / n_stu * 100) if n_stu else 0
+            item_stats.append({"title": it["title"], "kind": it["kind"], "n_sub": n_sub or 0, "n_stu": n_stu,
+                               "avg": avg_sc, "max": to_float(it["max_score"], 0), "rate": rate})
+        # Low attendance students
+        students = c.execute(
+            "select u.id,u.name from users u join enroll e on e.student_id=u.id where e.class_id=? order by u.name",
+            (cid,)).fetchall()
+        att_stats = []
+        for st in students:
+            r = c.execute("select status,count(*) cnt from attendance where class_id=? and student_id=? group by status",
+                          (cid, st["id"])).fetchall()
+            counts = {x["status"]: x["cnt"] for x in r}
+            total = sum(counts.values())
+            pct = ((counts.get("present", 0) + counts.get("late", 0)) / total * 100) if total else None
+            att_stats.append({"name": st["name"], "total": total, "counts": counts, "pct": pct})
+        att_stats.sort(key=lambda x: (x["pct"] is None, x["pct"] or 0))
+        # Missing submissions
+        miss_stats = []
+        for st in students:
+            miss = 0
+            for it in items:
+                if it["kind"] == "quiz":
+                    ex = c.execute("select 1 from quiz_attempts where item_id=? and student_id=? and submitted_at<>''",
+                                   (it["id"], st["id"])).fetchone()
+                else:
+                    ex = c.execute("select 1 from subs where item_id=? and student_id=?", (it["id"], st["id"])).fetchone()
+                if not ex:
+                    miss += 1
+            miss_stats.append({"name": st["name"], "miss": miss, "total": len(items)})
+        miss_stats.sort(key=lambda x: -x["miss"])
+        c.close()
+        item_trs = "".join(
+            f'<tr><td>{E(it["title"])}</td><td><span class="tag">{KINDS[it["kind"]]}</span></td>'
+            f'<td>{it["n_sub"]} / {it["n_stu"]} ({it["rate"]:.0f}%)</td>'
+            f'<td>{f"{it[\"avg\"]:.1f}" if it["avg"] is not None else "-"}</td>'
+            f'<td>{f"{it[\"max\"]:g}" if it["max"] else "-"}</td></tr>' for it in item_stats)
+        att_trs = "".join(
+            f'<tr><td>{E(a["name"])}</td><td>{a["total"]}</td>'
+            f'<td>{f"{a[\"pct\"]:.1f}%" if a["pct"] is not None else "-"}</td></tr>' for a in att_stats[:10])
+        miss_trs = "".join(
+            f'<tr><td>{E(m["name"])}</td><td class="{"bad" if m["miss"] > 0 else ""}">{m["miss"]} / {m["total"]}</td></tr>'
+            for m in miss_stats[:10])
+        body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
+                f'<h1>វិភាគថ្នាក់ — {E(cl["name"])}</h1>'
+                f'{class_tabs(cid, "analytics", True)}'
+                f'<h2>អត្រាការផ្ញើ និងពិន្ទុមធ្យមតាមធាតុ</h2>'
+                f'<div class="tbl"><table><thead><tr><th>ធាតុ</th><th>ប្រភេទ</th><th>បានផ្ញើ</th><th>មធ្យម</th><th>អតិបរមា</th></tr></thead>'
+                f'<tbody>{item_trs or "<tr><td colspan=5 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>'
+                f'<h2>សិស្សវត្តមានទាបបំផុត (10 នាក់)</h2>'
+                f'<div class="tbl"><table><thead><tr><th>សិស្ស</th><th>សរុប</th><th>%</th></tr></thead>'
+                f'<tbody>{att_trs or "<tr><td colspan=3 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>'
+                f'<h2>សិស្សមិនទាន់ផ្ញើច្រើនបំផុត (10 នាក់)</h2>'
+                f'<div class="tbl"><table><thead><tr><th>សិស្ស</th><th>មិនទាន់ផ្ញើ</th></tr></thead>'
+                f'<tbody>{miss_trs or "<tr><td colspan=2 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>')
+        self.send(200, page("វិភាគថ្នាក់", body, u, qs))
+
+    def class_settings(self, u, cid, qs):
+        c = db()
+        if not can_manage_class(c, u, cid):
+            c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
+        cl = c.execute("select * from classes where id=?", (cid,)).fetchone()
+        c.close()
+        join_url = f"{'https' if HTTPS_MODE else 'http'}://{self.headers.get('Host', '')}/join"
+        body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
+                f'<h1>ការកំណត់ថ្នាក់ — {E(cl["name"])}</h1>'
+                f'{class_tabs(cid, "settings", True)}'
+                f'<form class="box" method="post" action="/class/{cid}/settings" style="max-width:600px">{csrf_field(u)}'
+                f'<b>ទម្ងន់ពិន្ទុ</b> (ទុក 0 ទាំងអស់ = គិតមធ្យមធម្មតា)'
+                f'<label>កិច្ចការផ្ទះ (Homework)</label>'
+                f'<input type="number" name="w_homework" value="{E(cl["w_homework"])}" min="0" max="100" step="1">'
+                f'<label>Quiz</label>'
+                f'<input type="number" name="w_quiz" value="{E(cl["w_quiz"])}" min="0" max="100" step="1">'
+                f'<label>ប្រឡង (Exam)</label>'
+                f'<input type="number" name="w_exam" value="{E(cl["w_exam"])}" min="0" max="100" step="1">'
+                f'<label>ពិន្ទុជាប់ (%) — ក្រោមនេះ = F</label>'
+                f'<input type="number" name="pass_pct" value="{E(cl["pass_pct"])}" min="0" max="100" step="1">'
+                f'<button>រក្សាទុក</button></form>'
+                f'<div class="box"><b>🔗 កូដចូលថ្នាក់៖</b> <code style="font-size:1.3em;font-weight:700;letter-spacing:2px">{E(cl["join_code"])}</code>'
+                f' <span class="mu">(សិស្សចូល {E(join_url)} ហើយវាយកូដនេះ)</span>'
+                f'<form method="post" action="/class/{cid}/join_code/regen" style="display:inline;margin-left:10px" '
+                f'onsubmit="return confirm(\'បង្កើតកូដថ្មី? កូដចាស់នឹងមិនដំណើរការ!\');">'
+                f'{csrf_field(u)}<button class="secondary sm">បង្កើតកូដថ្មី</button></form></div>'
+                f'<div class="box"><b>📋 ចម្លងថ្នាក់រៀននេះ</b>'
+                f'<form method="post" action="/class/{cid}/clone" onsubmit="return confirm(\'ចម្លងថ្នាក់នេះ?\');" style="margin-top:8px">'
+                f'{csrf_field(u)}'
+                f'<label>ឈ្មោះថ្នាក់ថ្មី</label><input type="text" name="new_name" value="{E(cl["name"])} (Copy)" required>'
+                f'<label style="display:flex;align-items:center;gap:8px;margin-top:8px">'
+                f'<input type="checkbox" name="copy_students" value="1"> ចម្លងសិស្សផង</label>'
+                f'<label style="display:flex;align-items:center;gap:8px;margin-top:6px">'
+                f'<input type="checkbox" name="copy_items" value="1" checked> ចម្លងធាតុ (មេរៀន/កិច្ចការ/ប្រឡង)</label>'
+                f'<label style="display:flex;align-items:center;gap:8px;margin-top:6px">'
+                f'<input type="checkbox" name="copy_timetable" value="1" checked> ចម្លងកាលវិភាគ</label>'
+                f'<br><button class="warn">ចម្លងថ្នាក់</button></form></div>')
+        self.send(200, page("ការកំណត់ថ្នាក់", body, u, qs))
+
+    def join_page(self, u, qs):
+        if is_staff(u):
+            return self.go("/")
+        c = db()
+        my_classes = c.execute(
+            "select c.id,c.name from classes c join enroll e on e.class_id=c.id where e.student_id=?",
+            (u["id"],)).fetchall()
+        c.close()
+        body = (f'<h1>ចូលថ្នាក់ដោយប្រើកូដ</h1>'
+                f'<form class="box" method="post" action="/join" style="max-width:420px">{csrf_field(u)}'
+                f'<label>បញ្ចូលកូដថ្នាក់ (ឧ. ABCD12)</label>'
+                f'<input type="text" name="code" required maxlength="10" style="text-transform:uppercase;letter-spacing:2px" autofocus>'
+                f'<button>ចូលថ្នាក់</button></form>'
+                f'<h2>ថ្នាក់របស់ខ្ញុំ</h2>'
+                + ("".join(f'<div class="card" style="margin-bottom:6px"><a href="/class/{mc["id"]}">{E(mc["name"])}</a></div>' for mc in my_classes)
+                   if my_classes else '<p class="mu">មិនទាន់ចូលថ្នាក់ណាមួយទេ។</p>'))
+        self.send(200, page("ចូលថ្នាក់", body, u, qs))
 
     def editpage(self, u, iid):
         c = db()
@@ -1230,6 +1821,7 @@ class H(BaseHTTPRequestHandler):
         opts = "".join(f'<option value="{k}"{" selected" if i["kind"] == k else ""}>{v}</option>' for k, v in KINDS.items())
         resub_chk = " checked" if i["allow_resubmit"] else ""
         open_sub_chk = " checked" if i["submissions_open"] else ""
+        pin_chk = " checked" if i["pinned"] else ""
         body = (f'<p><a href="/class/{i["class_id"]}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p><h1>កែប្រែធាតុ</h1>'
                 f'<form class="box" method="post" enctype="multipart/form-data" action="/item/{iid}/edit">{csrf_field(u)}'
                 f'<label>ប្រភេទ</label><select name="kind">{opts}</select>'
@@ -1245,6 +1837,8 @@ class H(BaseHTTPRequestHandler):
                 f'<input type="checkbox" name="submissions_open" value="1"{open_sub_chk}> បើកទទួលការផ្ញើ</label>'
                 f'<label style="display:flex;align-items:center;gap:8px;margin-top:8px">'
                 f'<input type="checkbox" name="allow_resubmit" value="1"{resub_chk}> អនុញ្ញាតផ្ញើឡើងវិញ</label>'
+                f'<label style="display:flex;align-items:center;gap:8px;margin-top:8px">'
+                f'<input type="checkbox" name="pinned" value="1"{pin_chk}> 📌 Pin ធាតុ</label>'
                 f'<br><button>រក្សាទុកការកែប្រែ</button></form>')
         self.send(200, page("កែប្រែធាតុ", body, u))
 
@@ -1291,8 +1885,9 @@ class H(BaseHTTPRequestHandler):
         if not T and not is_locked_by_time:
             c.execute("insert or ignore into item_views(item_id,student_id,viewed_at) values(?,?,?)", (iid, u["id"], now()))
             c.commit()
-
-        other_classes = c.execute("select id,name from classes where id<>? order by name", (i["class_id"],)).fetchall()
+        other_classes = [oc for oc in c.execute(
+            "select id,name from classes where id<>? order by name", (i["class_id"],)).fetchall()
+            if member(c, u, oc["id"])]
         body = f'<p><a href="/class/{i["class_id"]}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p><h1>{E(i["title"])}</h1><p><span class="tag">{KINDS[i["kind"]]}</span></p>'
         if T:
             toggle_lbl = "បិទការផ្ញើ" if i["submissions_open"] else "បើកការផ្ញើ"
@@ -1332,7 +1927,6 @@ class H(BaseHTTPRequestHandler):
         if i["max_score"]:
             body += f'<p class="mu">ពិន្ទុអតិបរមា៖ {E(i["max_score"])}</p>'
 
-        # QUIZ MODE
         if i["kind"] == "quiz":
             qs_list = c.execute("select * from quiz_questions where item_id=? order by id", (iid,)).fetchall()
             tot_pts = sum(to_float(q["points"], 1) for q in qs_list)
@@ -1343,7 +1937,7 @@ class H(BaseHTTPRequestHandler):
                     corr = opts[q["correct_idx"]] if 0 <= q["correct_idx"] < 4 else ""
                     trs += (f'<tr><td>{E(q["q"])}</td><td>ក. {E(q["opt_a"])}<br>ខ. {E(q["opt_b"])}<br>'
                             f'គ. {E(q["opt_c"])}<br>ឃ. {E(q["opt_d"])}</td><td class="ok">{E(corr)}</td><td>{q["points"]}</td></tr>')
-                body += (f'<h2>សំណួរ Quiz សរុប ({len(qs_list)} សំណួរ, {tot_pts:g} ពិន្ទុ)</h2>'
+                body += (f'<h2>សំណួរ Quiz ({len(qs_list)} សំណួរ, {tot_pts:g} ពិន្ទុ)</h2>'
                          f'<div class="tbl"><table><thead><tr><th>សំណួរ</th><th>ជម្រើស</th><th>ចម្លើយ</th><th>ពិន្ទុ</th></tr></thead><tbody>{trs}</tbody></table></div>')
             else:
                 att = c.execute("select * from quiz_attempts where item_id=? and student_id=?", (iid, u["id"])).fetchone()
@@ -1420,7 +2014,6 @@ class H(BaseHTTPRequestHandler):
                     body += (f'<form class="box" method="post" enctype="multipart/form-data" action="/item/{iid}/submit">{csrf_field(u)}'
                              f'<label>ជ្រើសរើសឯកសារ</label><input type="file" name="file" required><br><button>ផ្ញើឯកសារ</button></form>')
 
-        # comments
         cmt_rows = c.execute(
             "select cm.body,cm.at,us.name,us.role from comments cm join users us on us.id=cm.user_id "
             "where cm.item_id=? order by cm.id asc", (iid,)).fetchall()
@@ -1446,7 +2039,8 @@ class H(BaseHTTPRequestHandler):
         c = db()
         tables = {}
         for t in ("settings", "users", "classes", "class_teachers", "enroll", "items", "subs",
-                  "comments", "activity_log", "announcements", "attendance", "quiz_questions", "quiz_attempts"):
+                  "comments", "activity_log", "announcements", "attendance", "quiz_questions", "quiz_attempts",
+                  "class_timetable", "class_posts", "class_post_replies", "report_notes"):
             tables[t] = [dict(r) for r in c.execute(f"select * from {t}").fetchall()]
         c.close()
         buf = io.BytesIO()
@@ -1600,6 +2194,18 @@ class H(BaseHTTPRequestHandler):
                 c.commit()
                 return self.password_page(u, "បានប្តូរពាក្យសម្ងាត់ដោយជោគជ័យ។", ok=True)
 
+            if p == "/join" and not T:
+                code = (f.get("code", "") or "").strip().upper()
+                if not code:
+                    return self.go("/join", msg="សូមបញ្ចូលកូដ។")
+                cl = c.execute("select * from classes where join_code=?", (code,)).fetchone()
+                if not cl:
+                    return self.go("/join", msg="រកមិនឃើញកូដថ្នាក់នេះទេ។")
+                c.execute("insert or ignore into enroll(student_id,class_id) values(?,?)", (u["id"], cl["id"]))
+                log_act(c, u["id"], "ចូលថ្នាក់ដោយកូដ", f"class={cl['id']}")
+                c.commit()
+                return self.go(f"/class/{cl['id']}", msg=f"បានចូលថ្នាក់ {cl['name']}។")
+
             if p == "/settings" and is_admin(u):
                 if f.get("school_name", "").strip():
                     set_setting(c, "school_name", f["school_name"].strip()[:120])
@@ -1652,25 +2258,24 @@ class H(BaseHTTPRequestHandler):
                               (cid, title[:200], body_txt[:4000], u["id"], now()))
                     log_act(c, u["id"], "ផ្សព្វផ្សាយជូនដំណឹង", title)
                     c.commit()
-                return self.go("/announcements", msg="បានផ្សព្វផ្សាយសេចក្តីជូនដំណឹង។")
+                return self.go("/announcements", msg="បានផ្សព្វផ្សាយ។")
 
             m = re.fullmatch(r"/announcements/(\d+)/delete", p)
             if m and T:
                 a0 = c.execute("select * from announcements where id=?", (int(m[1]),)).fetchone()
                 if a0 and (is_admin(u) or a0["author_id"] == u["id"] or (a0["class_id"] and member(c, u, a0["class_id"]))):
                     c.execute("delete from announcements where id=?", (a0["id"],))
-                    log_act(c, u["id"], "លុបជូនដំណឹង", a0["title"])
                     c.commit()
-                return self.go("/announcements", msg="បានលុបសេចក្តីជូនដំណឹង។")
+                return self.go("/announcements", msg="បានលុប។")
 
             m = re.fullmatch(r"/class/(\d+)/attendance", p)
             if m and T:
                 cid = int(m[1])
                 if not member(c, u, cid):
                     return self.err(u, "គ្មានសិទ្ធិ។", 403)
-                dt = f.get("date", now()[:10])
+                dt = f.get("date", today_iso())
                 if not valid_date(dt):
-                    dt = now()[:10]
+                    dt = today_iso()
                 for k in f:
                     ms = re.fullmatch(r"st_(\d+)", k)
                     if ms:
@@ -1714,14 +2319,16 @@ class H(BaseHTTPRequestHandler):
                 except Exception:
                     return self.err(u, "ឯកសារ Backup មិនត្រឹមត្រូវ។")
                 for t in ("comments", "item_views", "quiz_attempts", "quiz_questions", "subs", "attendance",
-                          "announcements", "items", "class_teachers", "enroll", "classes", "users", "activity_log", "sessions"):
+                          "announcements", "items", "class_teachers", "enroll", "classes", "users",
+                          "activity_log", "sessions", "class_timetable", "class_posts", "class_post_replies", "report_notes"):
                     c.execute(f"delete from {t}")
                 for r in tbls.get("users", []):
                     c.execute("insert or replace into users(id,name,role,username,pw) values(?,?,?,?,?)",
                               (r["id"], r["name"], r["role"], r["username"], r["pw"]))
                 for r in tbls.get("classes", []):
-                    c.execute("insert or replace into classes(id,name,teacher_id) values(?,?,?)",
-                              (r["id"], r["name"], r.get("teacher_id", 0)))
+                    c.execute("insert or replace into classes(id,name,teacher_id,join_code,w_homework,w_quiz,w_exam,pass_pct) values(?,?,?,?,?,?,?,?)",
+                              (r["id"], r["name"], r.get("teacher_id", 0), r.get("join_code", ""),
+                               r.get("w_homework", 0), r.get("w_quiz", 0), r.get("w_exam", 0), r.get("pass_pct", 50)))
                 for r in tbls.get("class_teachers", []):
                     c.execute("insert or replace into class_teachers(class_id,teacher_id) values(?,?)",
                               (r["class_id"], r["teacher_id"]))
@@ -1729,10 +2336,11 @@ class H(BaseHTTPRequestHandler):
                     c.execute("insert or replace into enroll(student_id,class_id) values(?,?)",
                               (r["student_id"], r["class_id"]))
                 for r in tbls.get("items", []):
-                    c.execute("insert or replace into items(id,class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit,submissions_open,link_url,duration_min) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    c.execute("insert or replace into items(id,class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit,submissions_open,link_url,duration_min,pinned) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                               (r["id"], r["class_id"], r["kind"], r["title"], r["info"], r["file"], r["fname"],
                                r["opens"], r["due"], r["max_score"], r.get("allow_resubmit", 0),
-                               r.get("submissions_open", 1), r.get("link_url", ""), r.get("duration_min", 30)))
+                               r.get("submissions_open", 1), r.get("link_url", ""), r.get("duration_min", 30),
+                               r.get("pinned", 0)))
                 for r in tbls.get("subs", []):
                     c.execute("insert or replace into subs(id,item_id,student_id,file,fname,at,late,score,feedback) values(?,?,?,?,?,?,?,?,?)",
                               (r["id"], r["item_id"], r["student_id"], r["file"], r["fname"], r["at"], r["late"], r["score"], r["feedback"]))
@@ -1751,6 +2359,18 @@ class H(BaseHTTPRequestHandler):
                 for r in tbls.get("activity_log", []):
                     c.execute("insert or replace into activity_log(id,user_id,action,detail,at) values(?,?,?,?,?)",
                               (r["id"], r.get("user_id"), r["action"], r.get("detail", ""), r["at"]))
+                for r in tbls.get("class_timetable", []):
+                    c.execute("insert or replace into class_timetable(id,class_id,day_idx,start_time,end_time,subject,room) values(?,?,?,?,?,?,?)",
+                              (r["id"], r["class_id"], r["day_idx"], r["start_time"], r["end_time"], r["subject"], r["room"]))
+                for r in tbls.get("class_posts", []):
+                    c.execute("insert or replace into class_posts(id,class_id,user_id,body,at,pinned,locked) values(?,?,?,?,?,?,?)",
+                              (r["id"], r["class_id"], r["user_id"], r["body"], r["at"], r.get("pinned", 0), r.get("locked", 0)))
+                for r in tbls.get("class_post_replies", []):
+                    c.execute("insert or replace into class_post_replies(id,post_id,user_id,body,at) values(?,?,?,?,?)",
+                              (r["id"], r["post_id"], r["user_id"], r["body"], r["at"]))
+                for r in tbls.get("report_notes", []):
+                    c.execute("insert or replace into report_notes(class_id,student_id,body,at) values(?,?,?,?)",
+                              (r["class_id"], r["student_id"], r["body"], r["at"]))
                 for r in tbls.get("settings", []):
                     c.execute("insert or replace into settings(key,val) values(?,?)", (r["key"], r["val"]))
                 for fn, data in uploads.items():
@@ -1766,8 +2386,8 @@ class H(BaseHTTPRequestHandler):
                 nm = f.get("name", "").strip()
                 if nm:
                     tid = 0 if is_admin(u) else u["id"]
-                    c.execute("insert into classes(name,teacher_id) values(?,?)", (nm, tid))
-                    log_act(c, u["id"], "បង្កើតថ្នាក់", nm)
+                    code = gen_join_code(c)
+                    c.execute("insert into classes(name,teacher_id,join_code) values(?,?,?)", (nm, tid, code))
                     c.commit()
                 return self.go("/", msg="បានបង្កើតថ្នាក់រៀន។")
 
@@ -1787,13 +2407,273 @@ class H(BaseHTTPRequestHandler):
                 if member(c, u, cid):
                     for it in c.execute("select id from items where class_id=?", (cid,)).fetchall():
                         delete_item_data(c, it["id"])
-                    c.execute("delete from enroll where class_id=?", (cid,))
-                    c.execute("delete from class_teachers where class_id=?", (cid,))
-                    c.execute("delete from attendance where class_id=?", (cid,))
-                    c.execute("delete from announcements where class_id=?", (cid,))
+                    for t in ("enroll", "class_teachers", "attendance", "announcements",
+                              "class_timetable", "report_notes"):
+                        c.execute(f"delete from {t} where class_id=?", (cid,))
+                    for pp in c.execute("select id from class_posts where class_id=?", (cid,)).fetchall():
+                        c.execute("delete from class_post_replies where post_id=?", (pp["id"],))
+                    c.execute("delete from class_posts where class_id=?", (cid,))
                     c.execute("delete from classes where id=?", (cid,))
                     c.commit()
                 return self.go("/", msg="បានលុបថ្នាក់រៀន។")
+
+            # Class Roster actions
+            m = re.fullmatch(r"/class/(\d+)/students/add", p)
+            if m and T:
+                cid = int(m[1])
+                if not can_manage_class(c, u, cid):
+                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
+                added = 0
+                for k in f:
+                    if k == "student_id":
+                        sid = to_int(f[k])
+                        if sid:
+                            c.execute("insert or ignore into enroll(student_id,class_id) values(?,?)", (sid, cid))
+                            added += 1
+                c.commit()
+                return self.go(f"/class/{cid}/students", msg=f"បានបន្ថែមសិស្ស {added} នាក់។")
+
+            m = re.fullmatch(r"/class/(\d+)/students/new", p)
+            if m and T:
+                cid = int(m[1])
+                if not can_manage_class(c, u, cid):
+                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
+                nm, un, pw = f.get("name", "").strip(), f.get("username", "").strip().lower(), f.get("password", "")
+                if not nm or not re.fullmatch(r"[a-z0-9_.]{2,30}", un) or len(pw) < 8:
+                    return self.err(u, "ព័ត៌មានមិនត្រឹមត្រូវ (ពាក្យសម្ងាត់ >= ៨ តួ)។")
+                if c.execute("select 1 from users where username=?", (un,)).fetchone():
+                    return self.err(u, "Username នេះមានរួចហើយ។")
+                c.execute("insert into users(name,role,username,pw) values(?,?,?,?)", (nm, "student", un, hp(pw)))
+                sid = c.execute("select id from users where username=?", (un,)).fetchone()[0]
+                c.execute("insert or ignore into enroll(student_id,class_id) values(?,?)", (sid, cid))
+                c.commit()
+                return self.go(f"/class/{cid}/students", msg="បានបង្កើតសិស្ស និងចូលថ្នាក់។")
+
+            m = re.fullmatch(r"/class/(\d+)/students/remove", p)
+            if m and T:
+                cid = int(m[1])
+                if not can_manage_class(c, u, cid):
+                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
+                sid = to_int(f.get("student_id"))
+                if sid:
+                    c.execute("delete from enroll where student_id=? and class_id=?", (sid, cid))
+                    c.commit()
+                return self.go(f"/class/{cid}/students", msg="បានដកសិស្សចេញពីថ្នាក់។")
+
+            m = re.fullmatch(r"/class/(\d+)/students/import", p)
+            if m and T:
+                cid = int(m[1])
+                if not can_manage_class(c, u, cid):
+                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
+                lines = [ln.strip() for ln in (f.get("bulk_lines", "") or "").splitlines() if ln.strip()]
+                added = 0
+                for ln in lines:
+                    parts = [x.strip() for x in ln.split(",")]
+                    if len(parts) < 3:
+                        continue
+                    nm, un, pw = parts[0], parts[1].lower(), parts[2]
+                    if not nm or len(pw) < 8 or not re.fullmatch(r"[a-z0-9_.]{2,30}", un):
+                        continue
+                    ex = c.execute("select id,role from users where username=?", (un,)).fetchone()
+                    if ex:
+                        if ex["role"] == "student":
+                            sid = ex["id"]
+                        else:
+                            continue
+                    else:
+                        c.execute("insert into users(name,role,username,pw) values(?,?,?,?)", (nm, "student", un, hp(pw)))
+                        sid = c.execute("select id from users where username=?", (un,)).fetchone()[0]
+                        added += 1
+                    c.execute("insert or ignore into enroll(student_id,class_id) values(?,?)", (sid, cid))
+                c.commit()
+                return self.go(f"/class/{cid}/students", msg=f"បាននាំចូលសិស្សថ្មី {added} នាក់។")
+
+            m = re.fullmatch(r"/class/(\d+)/gradebook/save", p)
+            if m and T:
+                cid = int(m[1])
+                if not can_manage_class(c, u, cid):
+                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
+                updated = 0
+                skipped = 0
+                for k in f:
+                    ms = re.fullmatch(r"sc_(\d+)", k)
+                    if not ms:
+                        continue
+                    sub_id = int(ms[1])
+                    row = c.execute(
+                        "select s.id,i.max_score,i.kind,i.class_id from subs s join items i on i.id=s.item_id where s.id=?",
+                        (sub_id,)).fetchone()
+                    if not row or row["class_id"] != cid or row["kind"] == "quiz":
+                        continue
+                    val = clean_score(f[k], row["max_score"])
+                    if val is None:
+                        skipped += 1
+                        continue
+                    c.execute("update subs set score=? where id=?", (val, sub_id))
+                    updated += 1
+                c.commit()
+                msg = f"បានរក្សាទុក {updated} ពិន្ទុ។"
+                if skipped:
+                    msg += f" (រំលង {skipped} តម្លៃមិនត្រឹមត្រូវ)"
+                return self.go(f"/class/{cid}/gradebook", msg=msg)
+
+            m = re.fullmatch(r"/class/(\d+)/timetable/add", p)
+            if m and T:
+                cid = int(m[1])
+                if not can_manage_class(c, u, cid):
+                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
+                day_idx = to_int(f.get("day_idx"), 0)
+                st_t = (f.get("start_time", "") or "").strip()
+                en_t = (f.get("end_time", "") or "").strip()
+                subj = (f.get("subject", "") or "").strip()
+                room = (f.get("room", "") or "").strip()
+                if day_idx is None or not (0 <= day_idx <= 6) or not valid_time(st_t) or not valid_time(en_t) or not subj:
+                    return self.err(u, "ព័ត៌មានកាលវិភាគមិនត្រឹមត្រូវ។")
+                c.execute("insert into class_timetable(class_id,day_idx,start_time,end_time,subject,room) values(?,?,?,?,?,?)",
+                          (cid, day_idx, st_t, en_t, subj[:100], room[:50]))
+                c.commit()
+                return self.go(f"/class/{cid}/calendar", msg="បានបន្ថែមម៉ោងរៀន។")
+
+            m = re.fullmatch(r"/class/(\d+)/timetable/(\d+)/delete", p)
+            if m and T:
+                cid, tid = int(m[1]), int(m[2])
+                if can_manage_class(c, u, cid):
+                    c.execute("delete from class_timetable where id=? and class_id=?", (tid, cid))
+                    c.commit()
+                return self.go(f"/class/{cid}/calendar", msg="បានលុបម៉ោងរៀន។")
+
+            m = re.fullmatch(r"/class/(\d+)/discussion/new", p)
+            if m:
+                cid = int(m[1])
+                if not member(c, u, cid):
+                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
+                txt = (f.get("body", "") or "").strip()
+                if txt and len(txt) <= MAX_COMMENT:
+                    c.execute("insert into class_posts(class_id,user_id,body,at) values(?,?,?,?)",
+                              (cid, u["id"], txt, now()))
+                    c.commit()
+                return self.go(f"/class/{cid}/discussion", msg="បានផ្សាយ។")
+
+            m = re.fullmatch(r"/class/(\d+)/discussion/(\d+)/reply", p)
+            if m:
+                cid, pid = int(m[1]), int(m[2])
+                if not member(c, u, cid):
+                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
+                pp = c.execute("select * from class_posts where id=? and class_id=?", (pid, cid)).fetchone()
+                if not pp or pp["locked"]:
+                    return self.err(u, "ប្រកាសនេះត្រូវ Lock ឬមិនមាន។")
+                txt = (f.get("body", "") or "").strip()
+                if txt and len(txt) <= MAX_COMMENT:
+                    c.execute("insert into class_post_replies(post_id,user_id,body,at) values(?,?,?,?)",
+                              (pid, u["id"], txt, now()))
+                    c.commit()
+                return self.go(f"/class/{cid}/discussion", msg="បានឆ្លើយតប។")
+
+            m = re.fullmatch(r"/class/(\d+)/discussion/(\d+)/delete", p)
+            if m:
+                cid, pid = int(m[1]), int(m[2])
+                pp = c.execute("select * from class_posts where id=? and class_id=?", (pid, cid)).fetchone()
+                if pp and (is_admin(u) or can_manage_class(c, u, cid) or pp["user_id"] == u["id"]):
+                    c.execute("delete from class_post_replies where post_id=?", (pid,))
+                    c.execute("delete from class_posts where id=?", (pid,))
+                    c.commit()
+                return self.go(f"/class/{cid}/discussion", msg="បានលុបប្រកាស។")
+
+            m = re.fullmatch(r"/class/(\d+)/discussion/(\d+)/pin", p)
+            if m and T:
+                cid, pid = int(m[1]), int(m[2])
+                if can_manage_class(c, u, cid):
+                    pp = c.execute("select pinned from class_posts where id=? and class_id=?", (pid, cid)).fetchone()
+                    if pp:
+                        c.execute("update class_posts set pinned=? where id=?", (0 if pp["pinned"] else 1, pid))
+                        c.commit()
+                return self.go(f"/class/{cid}/discussion")
+
+            m = re.fullmatch(r"/class/(\d+)/discussion/(\d+)/lock", p)
+            if m and T:
+                cid, pid = int(m[1]), int(m[2])
+                if can_manage_class(c, u, cid):
+                    pp = c.execute("select locked from class_posts where id=? and class_id=?", (pid, cid)).fetchone()
+                    if pp:
+                        c.execute("update class_posts set locked=? where id=?", (0 if pp["locked"] else 1, pid))
+                        c.commit()
+                return self.go(f"/class/{cid}/discussion")
+
+            m = re.fullmatch(r"/class/(\d+)/report/(\d+)/note", p)
+            if m and T:
+                cid, sid = int(m[1]), int(m[2])
+                if can_manage_class(c, u, cid):
+                    body = (f.get("body", "") or "").strip()[:2000]
+                    c.execute("insert or replace into report_notes(class_id,student_id,body,at) values(?,?,?,?)",
+                              (cid, sid, body, now()))
+                    c.commit()
+                return self.go(f"/class/{cid}/report/{sid}", msg="បានរក្សាទុកមតិ។")
+
+            m = re.fullmatch(r"/class/(\d+)/settings", p)
+            if m and T:
+                cid = int(m[1])
+                if not can_manage_class(c, u, cid):
+                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
+                w_hw = max(0, to_float(f.get("w_homework"), 0))
+                w_qz = max(0, to_float(f.get("w_quiz"), 0))
+                w_ex = max(0, to_float(f.get("w_exam"), 0))
+                pass_pct = max(0, min(100, to_float(f.get("pass_pct"), 50)))
+                c.execute("update classes set w_homework=?,w_quiz=?,w_exam=?,pass_pct=? where id=?",
+                          (w_hw, w_qz, w_ex, pass_pct, cid))
+                c.commit()
+                return self.go(f"/class/{cid}/settings", msg="បានរក្សាទុកការកំណត់ថ្នាក់។")
+
+            m = re.fullmatch(r"/class/(\d+)/join_code/regen", p)
+            if m and T:
+                cid = int(m[1])
+                if can_manage_class(c, u, cid):
+                    code = gen_join_code(c)
+                    c.execute("update classes set join_code=? where id=?", (code, cid))
+                    c.commit()
+                return self.go(f"/class/{cid}/settings", msg="បានបង្កើតកូដថ្មី។")
+
+            m = re.fullmatch(r"/class/(\d+)/clone", p)
+            if m and T:
+                cid = int(m[1])
+                if not can_manage_class(c, u, cid):
+                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
+                src = c.execute("select * from classes where id=?", (cid,)).fetchone()
+                new_name = (f.get("new_name", "") or "").strip()[:120] or (src["name"] + " (Copy)")
+                code = gen_join_code(c)
+                tid = 0 if is_admin(u) else u["id"]
+                c.execute("insert into classes(name,teacher_id,join_code,w_homework,w_quiz,w_exam,pass_pct) values(?,?,?,?,?,?,?)",
+                          (new_name, tid, code, src["w_homework"], src["w_quiz"], src["w_exam"], src["pass_pct"]))
+                ncid = c.execute("select last_insert_rowid() as id").fetchone()["id"]
+                if f.get("copy_students") == "1":
+                    for r in c.execute("select student_id from enroll where class_id=?", (cid,)).fetchall():
+                        c.execute("insert or ignore into enroll(student_id,class_id) values(?,?)", (r["student_id"], ncid))
+                if f.get("copy_items") == "1":
+                    for it in c.execute("select * from items where class_id=? order by id", (cid,)).fetchall():
+                        new_fn = copy_stored_file(it["file"])
+                        c.execute("insert into items(class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit,submissions_open,link_url,duration_min,pinned) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                  (ncid, it["kind"], it["title"], it["info"], new_fn, it["fname"] if new_fn else "",
+                                   "", "", it["max_score"], it["allow_resubmit"], 1, it["link_url"], it["duration_min"], 0))
+                        if it["kind"] == "quiz":
+                            new_iid = c.execute("select last_insert_rowid() as id").fetchone()["id"]
+                            for q in c.execute("select * from quiz_questions where item_id=?", (it["id"],)).fetchall():
+                                c.execute("insert into quiz_questions(item_id,q,opt_a,opt_b,opt_c,opt_d,correct_idx,points) values(?,?,?,?,?,?,?,?)",
+                                          (new_iid, q["q"], q["opt_a"], q["opt_b"], q["opt_c"], q["opt_d"], q["correct_idx"], q["points"]))
+                if f.get("copy_timetable") == "1":
+                    for s in c.execute("select * from class_timetable where class_id=?", (cid,)).fetchall():
+                        c.execute("insert into class_timetable(class_id,day_idx,start_time,end_time,subject,room) values(?,?,?,?,?,?)",
+                                  (ncid, s["day_idx"], s["start_time"], s["end_time"], s["subject"], s["room"]))
+                log_act(c, u["id"], "ចម្លងថ្នាក់", f"{src['name']} -> {new_name}")
+                c.commit()
+                return self.go(f"/class/{ncid}", msg=f"បានចម្លងថ្នាក់។ កូដចូលថ្នាក់៖ {code}")
+
+            m = re.fullmatch(r"/item/(\d+)/pin", p)
+            if m and T:
+                iid = int(m[1])
+                it = c.execute("select * from items where id=?", (iid,)).fetchone()
+                if it and member(c, u, it["class_id"]):
+                    c.execute("update items set pinned=? where id=?", (0 if it["pinned"] else 1, iid))
+                    c.commit()
+                return self.go(f"/class/{it['class_id']}" if it else "/")
 
             if p == "/students" and T:
                 un, nm, pw = f.get("username", "").strip().lower(), f.get("name", "").strip(), f.get("password", "")
@@ -1815,7 +2695,6 @@ class H(BaseHTTPRequestHandler):
                         if len(pw) < 8:
                             return self.err(u, "ពាក្យសម្ងាត់ >= ៨ តួ។")
                         c.execute("update users set pw=? where id=?", (hp(pw), sid))
-                        c.execute("delete from sessions where user_id=?", (sid,))
                 for k in f:
                     mc = re.fullmatch(r"c(\d+)", k)
                     if mc:
@@ -1867,6 +2746,7 @@ class H(BaseHTTPRequestHandler):
                 c.execute("delete from enroll where student_id=?", (sid,))
                 c.execute("delete from sessions where user_id=?", (sid,))
                 c.execute("delete from item_views where student_id=?", (sid,))
+                c.execute("delete from report_notes where student_id=?", (sid,))
                 c.execute("delete from users where id=? and role='student'", (sid,))
                 c.commit()
                 return self.go("/students", msg="បានលុបសិស្ស។")
@@ -1889,6 +2769,7 @@ class H(BaseHTTPRequestHandler):
                 opens_v = f.get("opens", "") if valid_dt(f.get("opens", "")) else ""
                 due_v = f.get("due", "") if valid_dt(f.get("due", "")) else ""
                 dur = max(1, min(300, to_int(f.get("duration_min"), 30)))
+                pinned = 1 if f.get("pinned") == "1" else 0
                 target_cids = []
                 for k in f:
                     mex = re.fullmatch(r"extra_c(\d+)", k)
@@ -1900,9 +2781,9 @@ class H(BaseHTTPRequestHandler):
                     target_cids.insert(0, base_cid)
                 for idx, tcid in enumerate(target_cids):
                     use_fn = (fn or "") if idx == 0 else (copy_stored_file(fn) if fn else "")
-                    c.execute("insert into items(class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit,submissions_open,link_url,duration_min) values(?,?,?,?,?,?,?,?,?,?,1,?,?)",
+                    c.execute("insert into items(class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit,submissions_open,link_url,duration_min,pinned) values(?,?,?,?,?,?,?,?,?,?,1,?,?,?)",
                               (tcid, kind, title, f.get("info", "")[:MAX_COMMENT * 4], use_fn, fname if use_fn else "",
-                               opens_v, due_v, (f.get("max_score") or "").strip(), resub, lk, dur))
+                               opens_v, due_v, (f.get("max_score") or "").strip(), resub, lk, dur, pinned))
                 log_act(c, u["id"], "បង្ហោះធាតុ", f"{title} ({kind})")
                 c.commit()
                 return self.go(f"/class/{base_cid}", msg="បានបង្ហោះដោយជោគជ័យ។")
@@ -1913,8 +2794,6 @@ class H(BaseHTTPRequestHandler):
                 cur = c.execute("select * from items where id=?", (iid,)).fetchone()
                 if not cur or not member(c, u, cur["class_id"]):
                     return self.err(u, "រកមិនឃើញ។", 404)
-                if f.get("kind") not in KINDS:
-                    return self.err(u, "ប្រភេទមិនត្រឹមត្រូវ។")
                 fn, fname = cur["file"], cur["fname"]
                 if f.get("remove_file") == "1":
                     rm_file(cur["file"]); fn = fname = ""
@@ -1929,9 +2808,10 @@ class H(BaseHTTPRequestHandler):
                 opens_v = f.get("opens", "") if valid_dt(f.get("opens", "")) else ""
                 due_v = f.get("due", "") if valid_dt(f.get("due", "")) else ""
                 dur = max(1, min(300, to_int(f.get("duration_min"), 30)))
-                c.execute("update items set kind=?,title=?,info=?,file=?,fname=?,opens=?,due=?,max_score=?,allow_resubmit=?,submissions_open=?,link_url=?,duration_min=? where id=?",
+                pinned = 1 if f.get("pinned") == "1" else 0
+                c.execute("update items set kind=?,title=?,info=?,file=?,fname=?,opens=?,due=?,max_score=?,allow_resubmit=?,submissions_open=?,link_url=?,duration_min=?,pinned=? where id=?",
                           (f.get("kind"), f.get("title", "").strip(), f.get("info", "")[:MAX_COMMENT * 4], fn, fname,
-                           opens_v, due_v, f.get("max_score", "").strip(), resub, sub_open, lk, dur, iid))
+                           opens_v, due_v, f.get("max_score", "").strip(), resub, sub_open, lk, dur, pinned, iid))
                 c.commit()
                 return self.go(f"/item/{iid}", msg="បានរក្សាទុក។")
 
@@ -1976,12 +2856,6 @@ class H(BaseHTTPRequestHandler):
                 att = c.execute("select * from quiz_attempts where item_id=? and student_id=?", (iid, u["id"])).fetchone()
                 if att and att["submitted_at"]:
                     return self.go(f"/item/{iid}", msg="អ្នកបានបញ្ជូនរួចហើយ។")
-                if it["opens"] and now() < it["opens"]:
-                    return self.err(u, "មិនទាន់ដល់ម៉ោងបើក។")
-                if att and att["started_at"]:
-                    st_dt = parse_dt(att["started_at"])
-                    if st_dt and (datetime.now(TZ) - st_dt).total_seconds() > to_int(it["duration_min"], 30) * 60 + 60:
-                        f = {}  # time expired: late answers are ignored
                 if not att:
                     c.execute("insert into quiz_attempts(item_id,student_id,answers_json,score,max_score,started_at,submitted_at) values(?,?,?,?,?,?,?)",
                               (iid, u["id"], "", 0, 0, now(), ""))
@@ -2013,14 +2887,15 @@ class H(BaseHTTPRequestHandler):
                 if not cur or not tcid or not member(c, u, tcid):
                     return self.err(u, "ថ្នាក់គោលដៅមិនត្រឹមត្រូវ។")
                 copied_fn = copy_stored_file(cur["file"])
-                c.execute("insert into items(class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit,submissions_open,link_url,duration_min) values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                c.execute("insert into items(class_id,kind,title,info,file,fname,opens,due,max_score,allow_resubmit,submissions_open,link_url,duration_min,pinned) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                           (tcid, cur["kind"], cur["title"], cur["info"], copied_fn, cur["fname"] if copied_fn else "",
                            cur["opens"], cur["due"], cur["max_score"], cur["allow_resubmit"], cur["submissions_open"],
-                           cur["link_url"], cur["duration_min"]))
-                new_id = c.execute("select last_insert_rowid()").fetchone()[0]
-                for q in c.execute("select * from quiz_questions where item_id=?", (iid,)).fetchall():
-                    c.execute("insert into quiz_questions(item_id,q,opt_a,opt_b,opt_c,opt_d,correct_idx,points) values(?,?,?,?,?,?,?,?)",
-                              (new_id, q["q"], q["opt_a"], q["opt_b"], q["opt_c"], q["opt_d"], q["correct_idx"], q["points"]))
+                           cur["link_url"], cur["duration_min"], 0))
+                if cur["kind"] == "quiz":
+                    new_iid = c.execute("select last_insert_rowid() as id").fetchone()["id"]
+                    for q in c.execute("select * from quiz_questions where item_id=?", (iid,)).fetchall():
+                        c.execute("insert into quiz_questions(item_id,q,opt_a,opt_b,opt_c,opt_d,correct_idx,points) values(?,?,?,?,?,?,?,?)",
+                                  (new_iid, q["q"], q["opt_a"], q["opt_b"], q["opt_c"], q["opt_d"], q["correct_idx"], q["points"]))
                 c.commit()
                 return self.go(f"/class/{tcid}", msg="បានចម្លង។")
 
@@ -2032,7 +2907,7 @@ class H(BaseHTTPRequestHandler):
                     nxt = 0 if cur["submissions_open"] else 1
                     c.execute("update items set submissions_open=? where id=?", (nxt, iid))
                     c.commit()
-                return self.go(f"/item/{iid}", msg="បានប្តូរស្ថានភាពបើក/បិទ។")
+                return self.go(f"/item/{iid}", msg="បានប្តូរស្ថានភាព។")
 
             m = re.fullmatch(r"/item/(\d+)/delete", p)
             if m and T:
@@ -2046,9 +2921,6 @@ class H(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/item/(\d+)/batch_grade", p)
             if m and T:
                 iid = int(m[1])
-                it0 = c.execute("select class_id from items where id=?", (iid,)).fetchone()
-                if not it0 or not can_manage_class(c, u, it0["class_id"]):
-                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
                 def_sc = (f.get("default_score", "") or "").strip()
                 def_fb = (f.get("default_feedback", "") or "").strip()
                 if def_sc or def_fb:
@@ -2098,7 +2970,7 @@ class H(BaseHTTPRequestHandler):
                 if "file" not in files:
                     return self.err(u, "សូមជ្រើសរើសឯកសារ។")
                 old = c.execute("select * from subs where item_id=? and student_id=?", (i["id"], u["id"])).fetchone()
-                if old and (i["kind"] == "exam" or not i["allow_resubmit"]):
+                if old and (i["kind"] == "exam" or ((old["score"] or old["feedback"]) and not i["allow_resubmit"])):
                     return self.err(u, "មិនអាចកែប្រែបានទេ។")
                 fn = save(*files["file"])
                 if not fn:
@@ -2116,17 +2988,16 @@ class H(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/grade/(\d+)", p)
             if m and T:
-                s = c.execute("select s.item_id,i.class_id,i.max_score from subs s join items i on i.id=s.item_id where s.id=?", (int(m[1]),)).fetchone()
-                if not s:
+                s = c.execute("select s.item_id,i.max_score,i.class_id from subs s join items i on i.id=s.item_id where s.id=?",
+                              (int(m[1]),)).fetchone()
+                if not s or not member(c, u, s["class_id"]):
                     return self.err(u, "រកមិនឃើញ។", 404)
-                if not can_manage_class(c, u, s["class_id"]):
-                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
-                sc_val = clean_score(f.get("score", ""), s["max_score"])
-                if sc_val is None:
-                    return self.err(u, "ពិន្ទុត្រូវជាលេខ ពី 0 ដល់ពិន្ទុអតិបរមា។")
+                val = clean_score(f.get("score"), s["max_score"])
                 fb = f.get("feedback", "").strip()[:MAX_COMMENT]
+                if val is None:
+                    return self.go(f"/item/{s['item_id']}", msg="ពិន្ទុមិនត្រឹមត្រូវ។")
                 c.execute("update subs set score=?,feedback=? where id=?",
-                          (sc_val, fb, int(m[1])))
+                          (val, fb, int(m[1])))
                 c.commit()
                 return self.go(f"/item/{s['item_id']}", msg="បានរក្សាទុកពិន្ទុ។")
 
