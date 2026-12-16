@@ -1614,16 +1614,21 @@ class H(BaseHTTPRequestHandler):
         c.close()
         self.send(200, page("ពិភាក្សា", body, u, qs))
 
-    def class_reports(self, u, cid, qs):
+  def class_reports(self, u, cid, qs):
         c = db()
         if not can_manage_class(c, u, cid):
             c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
         cl, items, students, rows = class_grades(c, cid)
         c.close()
-        trs = "".join(
-            f'<tr><td><a href="/class/{cid}/report/{st["id"]}">{E(st["name"])}</a></td>'
-            f'<td>{f"{st[\"avg\"]:.1f}%" if st["avg"] is not None else "-"}</td>'
-            f'<td>{E(st["letter"]) or "-"}</td><td>{st["rank"] or "-"}</td></tr>' for st in rows)
+        trs_list = []
+        for st in rows:
+            avg_txt = f"{st['avg']:.1f}%" if st["avg"] is not None else "-"
+            trs_list.append(
+                f'<tr><td><a href="/class/{cid}/report/{st["id"]}">{E(st["name"])}</a></td>'
+                f'<td>{avg_txt}</td>'
+                f'<td>{E(st["letter"]) or "-"}</td><td>{st["rank"] or "-"}</td></tr>'
+            )
+        trs = "".join(trs_list)
         body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
                 f'<h1>ព្រឹត្តិបត្រពិន្ទុ — {E(cl["name"])}</h1>'
                 f'{class_tabs(cid, "reports", True)}'
@@ -1683,7 +1688,7 @@ class H(BaseHTTPRequestHandler):
                      f'<button>រក្សាទុកមតិ</button></form>')
         self.send(200, page("ព្រឹត្តិបត្រពិន្ទុ", body, u, qs))
 
-    def class_analytics(self, u, cid, qs):
+  def class_analytics(self, u, cid, qs):
         c = db()
         if not can_manage_class(c, u, cid):
             c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
@@ -1701,7 +1706,6 @@ class H(BaseHTTPRequestHandler):
             rate = (n_sub / n_stu * 100) if n_stu else 0
             item_stats.append({"title": it["title"], "kind": it["kind"], "n_sub": n_sub or 0, "n_stu": n_stu,
                                "avg": avg_sc, "max": to_float(it["max_score"], 0), "rate": rate})
-        # Low attendance students
         students = c.execute(
             "select u.id,u.name from users u join enroll e on e.student_id=u.id where e.class_id=? order by u.name",
             (cid,)).fetchall()
@@ -1714,7 +1718,6 @@ class H(BaseHTTPRequestHandler):
             pct = ((counts.get("present", 0) + counts.get("late", 0)) / total * 100) if total else None
             att_stats.append({"name": st["name"], "total": total, "counts": counts, "pct": pct})
         att_stats.sort(key=lambda x: (x["pct"] is None, x["pct"] or 0))
-        # Missing submissions
         miss_stats = []
         for st in students:
             miss = 0
@@ -1729,17 +1732,30 @@ class H(BaseHTTPRequestHandler):
             miss_stats.append({"name": st["name"], "miss": miss, "total": len(items)})
         miss_stats.sort(key=lambda x: -x["miss"])
         c.close()
-        item_trs = "".join(
-            f'<tr><td>{E(it["title"])}</td><td><span class="tag">{KINDS[it["kind"]]}</span></td>'
-            f'<td>{it["n_sub"]} / {it["n_stu"]} ({it["rate"]:.0f}%)</td>'
-            f'<td>{f"{it[\"avg\"]:.1f}" if it["avg"] is not None else "-"}</td>'
-            f'<td>{f"{it[\"max\"]:g}" if it["max"] else "-"}</td></tr>' for it in item_stats)
-        att_trs = "".join(
-            f'<tr><td>{E(a["name"])}</td><td>{a["total"]}</td>'
-            f'<td>{f"{a[\"pct\"]:.1f}%" if a["pct"] is not None else "-"}</td></tr>' for a in att_stats[:10])
+
+        item_trs_list = []
+        for it in item_stats:
+            avg_txt = f"{it['avg']:.1f}" if it["avg"] is not None else "-"
+            max_txt = f"{it['max']:g}" if it["max"] else "-"
+            item_trs_list.append(
+                f'<tr><td>{E(it["title"])}</td><td><span class="tag">{KINDS[it["kind"]]}</span></td>'
+                f'<td>{it["n_sub"]} / {it["n_stu"]} ({it["rate"]:.0f}%)</td>'
+                f'<td>{avg_txt}</td><td>{max_txt}</td></tr>'
+            )
+        item_trs = "".join(item_trs_list)
+
+        att_trs_list = []
+        for a in att_stats[:10]:
+            pct_txt = f"{a['pct']:.1f}%" if a["pct"] is not None else "-"
+            att_trs_list.append(
+                f'<tr><td>{E(a["name"])}</td><td>{a["total"]}</td><td>{pct_txt}</td></tr>'
+            )
+        att_trs = "".join(att_trs_list)
+
         miss_trs = "".join(
             f'<tr><td>{E(m["name"])}</td><td class="{"bad" if m["miss"] > 0 else ""}">{m["miss"]} / {m["total"]}</td></tr>'
             for m in miss_stats[:10])
+
         body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
                 f'<h1>វិភាគថ្នាក់ — {E(cl["name"])}</h1>'
                 f'{class_tabs(cid, "analytics", True)}'
