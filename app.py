@@ -1613,8 +1613,7 @@ class H(BaseHTTPRequestHandler):
                 f'<div class="box">{html_posts or "<p class=mu>មិនទាន់មានប្រកាសទេ។</p>"}</div>')
         c.close()
         self.send(200, page("ពិភាក្សា", body, u, qs))
-
-           def class_reports(self, u, cid, qs):
+    def class_reports(self, u, cid, qs):
         c = db()
         if not can_manage_class(c, u, cid):
             c.close()
