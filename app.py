@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Student portal with Gradebook, To-Do, Announcements, Attendance, Quiz, Multi-teacher, Settings.
-Run: python3 app.py [port]   (Python 3.8+, nothing to install)"""
-import os, re, sys, csv, io, json, base64, time, hmac, uuid, html, sqlite3, secrets, hashlib, zipfile
+Run: python3 app.py [port]   (Python 3.9+; on Windows also: pip install tzdata)"""
+import os, re, sys, math, csv, io, json, base64, time, hmac, uuid, html, sqlite3, secrets, hashlib, zipfile
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -80,7 +80,7 @@ def tok_hash(tok):
 
 def csv_safe(v):
     s = "" if v is None else str(v)
-    return "'" + s if s[:1] in "=+-@" else s
+    return "'" + s if s and s[0] in "=+-@\t\r" else s
 
 
 def valid_dt(s):
@@ -149,7 +149,7 @@ def db():
     return c
 
 
-def hp(p, salt=None, iters=200000):
+def hp(p, salt=None, iters=600000):
     salt = salt or secrets.token_hex(16)
     h = hashlib.pbkdf2_hmac("sha256", p.encode(), salt.encode(), iters).hex()
     return f"{iters}${salt}${h}"
@@ -388,6 +388,7 @@ td input[type=text]{width:auto;min-width:75px}
 .comment-item{padding:10px 0;border-top:1px solid var(--ln)}.comment-item:first-child{border-top:0;padding-top:0}
 .top-btn{position:fixed;right:18px;bottom:18px;z-index:25;border-radius:999px;padding:8px 14px;margin:0;box-shadow:0 4px 12px rgba(0,0,0,.15)}
 :focus-visible{outline:3px solid var(--a);outline-offset:2px}
+.nav-form{display:inline;margin:0}.nav-form button{margin:0;background:transparent;color:var(--bad);border:1px solid transparent;padding:6px 12px;border-radius:8px;font-size:.92rem}.nav-form button:hover{background:rgba(181,68,110,.08);border-color:rgba(181,68,110,.3)}
 .gb-tot{background:rgba(31,111,178,.08);font-weight:700}
 .timer-box{background:var(--warn);color:#fff;padding:8px 14px;border-radius:8px;font-weight:700;display:inline-block}
 """
@@ -473,11 +474,12 @@ def page(title, body, u=None, qs=None, c=None):
         if is_staff(u):
             t_link = '<a href="/teachers">គ្រូបង្រៀន</a>' if is_admin(u) else ''
             s_link = '<a href="/settings">ការកំណត់</a>' if is_admin(u) else ''
+            b_link = '<a href="/backup">បម្រុងទុក</a>' if is_admin(u) else ''
             extra_nav = (
                 '<a href="/students">សិស្ស</a>'
                 f'{t_link}'
                 '<a href="/announcements">ជូនដំណឹង</a>'
-                '<a href="/backup">បម្រុងទុក</a>'
+                f'{b_link}'
                 '<a href="/logs">កំណត់ហេតុ</a>'
                 f'{s_link}'
             )
@@ -493,7 +495,7 @@ def page(title, body, u=None, qs=None, c=None):
             f'{extra_nav}'
             '<a href="/password">ប្តូរពាក្យសម្ងាត់</a>'
             '<button type="button" class="nav-theme" onclick="toggleTheme()">ពន្លឺ / ងងឹត</button>'
-            '<a href="/logout" class="nav-logout">ចាកចេញ</a>'
+            f'<form method="post" action="/logout" class="nav-form">{csrf_field(u)}<button type="submit">ចាកចេញ</button></form>'
             '</div>'
         )
     else:
@@ -506,10 +508,10 @@ def page(title, body, u=None, qs=None, c=None):
     top_btn = '<button type="button" class="secondary top-btn" onclick="window.scrollTo({top:0,behavior:\'smooth\'})">&uarr; ទៅលើ</button>' if u else ""
     return (f'<!doctype html><html lang="km"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{E(title)} - {E(school_name)}</title>'
-            f'<link rel="stylesheet" href="/static/app.css?v=3">{THEME_BOOTSTRAP}</head><body>'
+            f'<link rel="stylesheet" href="/static/app.css?v=4">{THEME_BOOTSTRAP}</head><body>'
             f'<header><a class="brand" href="/">{E(school_name)}</a>{who}</header>'
             f'<main>{bn}{body}</main>{top_btn}'
-            f'<script src="/static/app.js?v=3"></script></body></html>')
+            f'<script src="/static/app.js?v=4"></script></body></html>')
 
 
 def login_page(msg=""):
@@ -547,8 +549,26 @@ def fmt_score(score, max_score):
     return ""
 
 
+def clean_score(val, mx=""):
+    """Return normalized numeric score string, "" if empty, None if invalid."""
+    v = (val or "").strip()
+    if not v:
+        return ""
+    try:
+        x = float(v)
+    except ValueError:
+        return None
+    if not math.isfinite(x) or x < 0:
+        return None
+    m = to_float(mx, 0)
+    if m and x > m:
+        return None
+    return f"{x:g}"
+
+
 def status(s, max_score=""):
-    if not s or not s["id"]:
+    sid = None if not s else (s["sid"] if "sid" in s.keys() else s["id"])
+    if not sid:
         return '<span class="mu">មិនទាន់ផ្ញើ</span>'
     t = '<span class="bad">ផ្ញើយឺតកំណត់</span>' if s["late"] else '<span class="ok">បានផ្ញើរួច</span>'
     sc = fmt_score(s["score"], max_score)
@@ -559,6 +579,7 @@ def status(s, max_score=""):
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def log_message(self, *a):
         pass
@@ -628,9 +649,6 @@ class H(BaseHTTPRequestHandler):
     def form(self):
         n = to_int(self.headers.get("Content-Length", 0), 0)
         if n > MAX_MB * 1024 * 1024 + 200000:
-            if n <= 1024 * 1024 * 1024:
-                while n > 0:
-                    n -= len(self.rfile.read(min(n, 1024 * 1024)))
             return None
         raw = self.rfile.read(max(0, n))
         ct = self.headers.get("Content-Type", "")
@@ -653,8 +671,28 @@ class H(BaseHTTPRequestHandler):
             f = {k: v[0] for k, v in parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True).items()}
         return f, files
 
-    # ---------- GET ----------
+    def _guard(self, fn):
+        try:
+            fn()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            self.close_connection = True
+            try:
+                self.send(500, page("កំហុស", "<h1>មានបញ្ហាក្នុងប្រព័ន្ធ</h1><p>សូមព្យាយាមម្តងទៀត។</p>"))
+            except Exception:
+                pass
+
     def do_GET(self):
+        self._guard(self._do_GET)
+
+    def do_POST(self):
+        self._guard(self._do_POST)
+
+    # ---------- GET ----------
+    def _do_GET(self):
         parsed = urlparse(self.path)
         p = parsed.path
         qs = parse_qs(parsed.query)
@@ -665,10 +703,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/login":
             return self.send(200, login_page())
         if p == "/logout":
-            ck = SimpleCookie(self.headers.get("Cookie", ""))
-            if "t" in ck:
-                c = db(); c.execute("delete from sessions where tok=?", (tok_hash(ck["t"].value),)); c.commit(); c.close()
-            return self.go("/login", [("Set-Cookie", "t=; Max-Age=0; Path=/")])
+            return self.go("/")
         u = self.user()
         if not u:
             return self.go("/login")
@@ -688,9 +723,9 @@ class H(BaseHTTPRequestHandler):
             return self.teachers_page(u, qs)
         if p == "/settings" and is_admin(u):
             return self.settings_page(u, qs)
-        if p == "/backup" and is_staff(u):
+        if p == "/backup" and is_admin(u):
             return self.backup_page(u, qs)
-        if p == "/backup/download.zip" and is_staff(u):
+        if p == "/backup/download.zip" and is_admin(u):
             return self.download_backup_zip(u)
         if p == "/logs" and is_staff(u):
             return self.logs_page(u, qs)
@@ -849,7 +884,7 @@ class H(BaseHTTPRequestHandler):
         c = db()
         if is_staff(u):
             cls = c.execute("select * from classes order by name").fetchall()
-            cls_opts = '<option value="0">គ្រប់ថ្នាក់ / ទូទៅ</option>' + "".join(
+            cls_opts = ('<option value="0">គ្រប់ថ្នាក់ / ទូទៅ</option>' if is_admin(u) else '') + "".join(
                 f'<option value="{k["id"]}">{E(k["name"])}</option>' for k in cls if member(c, u, k["id"]))
             form = (f'<form class="box" method="post" action="/announcements">{csrf_field(u)}'
                     '<b>បង្កើតសេចក្តីជូនដំណឹងថ្មី</b>'
@@ -1004,6 +1039,8 @@ class H(BaseHTTPRequestHandler):
             (u["id"], u["id"], cid)).fetchall()
         n = c.execute("select count(*) from enroll where class_id=?", (cid,)).fetchone()[0]
         T = can_manage_class(c, u, cid)
+        copy_opts = "".join(f'<option value="{k["id"]}"{" selected" if k["id"] == cid else ""}>{E(k["name"])}</option>'
+                            for k in all_classes if T and member(c, u, k["id"]))
         trs = ""
         for i in items:
             dl = ("កំណត់៖ " if i["kind"] in ("homework", "quiz") else "បិទ៖ ") + nice(i["due"]) if i["due"] else ""
@@ -1020,7 +1057,7 @@ class H(BaseHTTPRequestHandler):
                                    f'{csrf_field(u)}<button class="secondary sm">{toggle_lbl}</button></form>')
                 actions = (f'<td><div class="row"><a href="/item/{i["id"]}/edit">កែ</a>'
                            f'<form method="post" action="/item/{i["id"]}/copy" style="display:inline">'
-                           f'{csrf_field(u)}<button class="secondary sm">ចម្លង</button></form>'
+                           f'{csrf_field(u)}<select name="target_cid" style="width:auto">{copy_opts}</select> <button class="secondary sm">ចម្លង</button></form>'
                            f'{toggle_form}'
                            f'<form method="post" action="/item/{i["id"]}/delete" style="display:inline" '
                            f'onsubmit="return confirm(\'លុបធាតុនេះ?\');">'
@@ -1186,8 +1223,9 @@ class H(BaseHTTPRequestHandler):
     def editpage(self, u, iid):
         c = db()
         i = c.execute("select * from items where id=?", (iid,)).fetchone()
+        ok = bool(i) and can_manage_class(c, u, i["class_id"])
         c.close()
-        if not i or not can_manage_class(c if False else db(), u, i["class_id"]):
+        if not ok:
             return self.err(u, "រកមិនឃើញទិន្នន័យនេះទេ។", 404)
         opts = "".join(f'<option value="{k}"{" selected" if i["kind"] == k else ""}>{v}</option>' for k, v in KINDS.items())
         resub_chk = " checked" if i["allow_resubmit"] else ""
@@ -1320,6 +1358,11 @@ class H(BaseHTTPRequestHandler):
                     elif not qs_list:
                         body += '<p class="mu">មិនទាន់មានសំណួរទេ។</p>'
                     else:
+                        if not att:
+                            c.execute("insert or ignore into quiz_attempts(item_id,student_id,answers_json,score,max_score,started_at,submitted_at) values(?,?,?,?,?,?,?)",
+                                      (iid, u["id"], "", 0, 0, now(), ""))
+                            c.commit()
+                            att = c.execute("select * from quiz_attempts where item_id=? and student_id=?", (iid, u["id"])).fetchone()
                         start_ts = att["started_at"] if att else None
                         remain_sec = 0
                         if start_ts:
@@ -1370,7 +1413,7 @@ class H(BaseHTTPRequestHandler):
                 if s:
                     body += (f'<div class="box">{status(s, i["max_score"])}<br>ឯកសារ៖ '
                              f'<a href="/file/sub/{s["id"]}">{E(s["fname"])}</a> <span class="mu">({nice(s["at"])})</span></div>')
-                closed = (not i["submissions_open"]) or bool(i["due"] and i["kind"] == "exam" and now() > i["due"])
+                closed = (not i["submissions_open"]) or bool(i["due"] and i["kind"] == "exam" and now() > i["due"]) or bool(s and (i["kind"] == "exam" or not i["allow_resubmit"]))
                 if closed:
                     body += '<p class="bad">បានបិទការទទួល។</p>'
                 else:
@@ -1447,7 +1490,7 @@ class H(BaseHTTPRequestHandler):
     def export_csv(self, u, iid):
         c = db()
         i = c.execute("select * from items where id=?", (iid,)).fetchone()
-        if not i:
+        if not i or not can_manage_class(c, u, i["class_id"]):
             c.close(); return self.err(u, "រកមិនឃើញទិន្នន័យនេះទេ។", 404)
         rows = c.execute("select u.name,u.username,s.fname,s.at,s.late,s.score,s.feedback from users u join enroll e on e.student_id=u.id "
                          "left join subs s on s.item_id=? and s.student_id=u.id where e.class_id=? order by u.name", (iid, i["class_id"])).fetchall()
@@ -1470,7 +1513,7 @@ class H(BaseHTTPRequestHandler):
             ok = r and member(c, u, r["class_id"]) and (is_staff(u) or not r["opens"] or now() >= r["opens"])
         else:
             r = c.execute("select s.*,i.class_id from subs s join items i on i.id=s.item_id where s.id=?", (rid,)).fetchone()
-            ok = r and (is_staff(u) or r["student_id"] == u["id"])
+            ok = r and ((is_staff(u) and member(c, u, r["class_id"])) or r["student_id"] == u["id"])
         c.close()
         if not ok or not r["file"]:
             return self.err(u, "រកមិនឃើញឯកសារទេ។", 404)
@@ -1488,8 +1531,14 @@ class H(BaseHTTPRequestHandler):
         self.send(200, data, ctype, extra)
 
     # ---------- POST ----------
-    def do_POST(self):
+    def _do_POST(self):
         p = urlparse(self.path).path
+        if p == "/login" and to_int(self.headers.get("Content-Length", 0), 0) > 20000:
+            self.close_connection = True
+            return self.send(413, "Too large", "text/plain")
+        if p != "/login" and not self.user():
+            self.close_connection = True
+            return self.go("/login")
         r = self.form()
         if r is None:
             self.close_connection = True
@@ -1508,7 +1557,7 @@ class H(BaseHTTPRequestHandler):
             row = c.execute("select * from users where username=?", (un_key,)).fetchone()
             if row and chk(f.get("password", ""), row["pw"]):
                 FAILED_LOGINS.pop(key, None)
-                if row["pw"].count("$") == 1:
+                if row["pw"].count("$") == 1 or to_int(row["pw"].split("$")[0], 0) < 600000:
                     c.execute("update users set pw=? where id=?", (hp(f.get("password", "")), row["id"]))
                 tok = secrets.token_urlsafe(24)
                 tok_h = tok_hash(tok)
@@ -1530,6 +1579,9 @@ class H(BaseHTTPRequestHandler):
             return self.go("/login")
         if not self.valid_csrf(u, f):
             return self.err(u, "CSRF token មិនត្រឹមត្រូវ។", 403)
+        if p == "/logout":
+            c = db(); c.execute("delete from sessions where tok=?", (u["_tok"],)); c.commit(); c.close()
+            return self.go("/login", [("Set-Cookie", "t=; Max-Age=0; Path=/")])
         T = is_staff(u)
         c = db()
         try:
@@ -1594,7 +1646,7 @@ class H(BaseHTTPRequestHandler):
                 title = f.get("title", "").strip()
                 body_txt = f.get("body", "").strip()
                 if title and body_txt:
-                    if cid and not member(c, u, cid):
+                    if (not cid and not is_admin(u)) or (cid and not member(c, u, cid)):
                         return self.err(u, "គ្មានសិទ្ធិក្នុងថ្នាក់នេះទេ។", 403)
                     c.execute("insert into announcements(class_id,title,body,author_id,at) values(?,?,?,?,?)",
                               (cid, title[:200], body_txt[:4000], u["id"], now()))
@@ -1604,8 +1656,11 @@ class H(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/announcements/(\d+)/delete", p)
             if m and T:
-                c.execute("delete from announcements where id=?", (int(m[1]),))
-                c.commit()
+                a0 = c.execute("select * from announcements where id=?", (int(m[1]),)).fetchone()
+                if a0 and (is_admin(u) or a0["author_id"] == u["id"] or (a0["class_id"] and member(c, u, a0["class_id"]))):
+                    c.execute("delete from announcements where id=?", (a0["id"],))
+                    log_act(c, u["id"], "លុបជូនដំណឹង", a0["title"])
+                    c.commit()
                 return self.go("/announcements", msg="បានលុបសេចក្តីជូនដំណឹង។")
 
             m = re.fullmatch(r"/class/(\d+)/attendance", p)
@@ -1620,6 +1675,8 @@ class H(BaseHTTPRequestHandler):
                     ms = re.fullmatch(r"st_(\d+)", k)
                     if ms:
                         sid = int(ms[1])
+                        if not c.execute("select 1 from enroll where student_id=? and class_id=?", (sid, cid)).fetchone():
+                            continue
                         st_val = f.get(k, "present")
                         if st_val not in ("present", "absent", "late", "excused"):
                             st_val = "present"
@@ -1630,13 +1687,15 @@ class H(BaseHTTPRequestHandler):
                 c.commit()
                 return self.go(f"/class/{cid}/attendance?date={dt}", msg="បានរក្សាទុកវត្តមាន។")
 
-            if p == "/backup/restore" and T:
+            if p == "/backup/restore" and is_admin(u):
                 if "backup_file" not in files or not files["backup_file"][1]:
                     return self.err(u, "សូមជ្រើសរើសឯកសារ Backup។")
                 raw = files["backup_file"][1]
                 try:
                     if raw[:2] == b"PK":
                         with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                            if sum(z.file_size for z in zf.infolist()) > 1024 ** 3:
+                                raise ValueError("too big")
                             pkg = json.loads(zf.read("data.json").decode("utf-8"))
                             uploads = {}
                             for name in zf.namelist():
@@ -1756,6 +1815,7 @@ class H(BaseHTTPRequestHandler):
                         if len(pw) < 8:
                             return self.err(u, "ពាក្យសម្ងាត់ >= ៨ តួ។")
                         c.execute("update users set pw=? where id=?", (hp(pw), sid))
+                        c.execute("delete from sessions where user_id=?", (sid,))
                 for k in f:
                     mc = re.fullmatch(r"c(\d+)", k)
                     if mc:
@@ -1853,6 +1913,8 @@ class H(BaseHTTPRequestHandler):
                 cur = c.execute("select * from items where id=?", (iid,)).fetchone()
                 if not cur or not member(c, u, cur["class_id"]):
                     return self.err(u, "រកមិនឃើញ។", 404)
+                if f.get("kind") not in KINDS:
+                    return self.err(u, "ប្រភេទមិនត្រឹមត្រូវ។")
                 fn, fname = cur["file"], cur["fname"]
                 if f.get("remove_file") == "1":
                     rm_file(cur["file"]); fn = fname = ""
@@ -1914,6 +1976,12 @@ class H(BaseHTTPRequestHandler):
                 att = c.execute("select * from quiz_attempts where item_id=? and student_id=?", (iid, u["id"])).fetchone()
                 if att and att["submitted_at"]:
                     return self.go(f"/item/{iid}", msg="អ្នកបានបញ្ជូនរួចហើយ។")
+                if it["opens"] and now() < it["opens"]:
+                    return self.err(u, "មិនទាន់ដល់ម៉ោងបើក។")
+                if att and att["started_at"]:
+                    st_dt = parse_dt(att["started_at"])
+                    if st_dt and (datetime.now(TZ) - st_dt).total_seconds() > to_int(it["duration_min"], 30) * 60 + 60:
+                        f = {}  # time expired: late answers are ignored
                 if not att:
                     c.execute("insert into quiz_attempts(item_id,student_id,answers_json,score,max_score,started_at,submitted_at) values(?,?,?,?,?,?,?)",
                               (iid, u["id"], "", 0, 0, now(), ""))
@@ -1949,6 +2017,10 @@ class H(BaseHTTPRequestHandler):
                           (tcid, cur["kind"], cur["title"], cur["info"], copied_fn, cur["fname"] if copied_fn else "",
                            cur["opens"], cur["due"], cur["max_score"], cur["allow_resubmit"], cur["submissions_open"],
                            cur["link_url"], cur["duration_min"]))
+                new_id = c.execute("select last_insert_rowid()").fetchone()[0]
+                for q in c.execute("select * from quiz_questions where item_id=?", (iid,)).fetchall():
+                    c.execute("insert into quiz_questions(item_id,q,opt_a,opt_b,opt_c,opt_d,correct_idx,points) values(?,?,?,?,?,?,?,?)",
+                              (new_id, q["q"], q["opt_a"], q["opt_b"], q["opt_c"], q["opt_d"], q["correct_idx"], q["points"]))
                 c.commit()
                 return self.go(f"/class/{tcid}", msg="បានចម្លង។")
 
@@ -1974,6 +2046,9 @@ class H(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/item/(\d+)/batch_grade", p)
             if m and T:
                 iid = int(m[1])
+                it0 = c.execute("select class_id from items where id=?", (iid,)).fetchone()
+                if not it0 or not can_manage_class(c, u, it0["class_id"]):
+                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
                 def_sc = (f.get("default_score", "") or "").strip()
                 def_fb = (f.get("default_feedback", "") or "").strip()
                 if def_sc or def_fb:
@@ -2023,7 +2098,7 @@ class H(BaseHTTPRequestHandler):
                 if "file" not in files:
                     return self.err(u, "សូមជ្រើសរើសឯកសារ។")
                 old = c.execute("select * from subs where item_id=? and student_id=?", (i["id"], u["id"])).fetchone()
-                if old and (i["kind"] == "exam" or ((old["score"] or old["feedback"]) and not i["allow_resubmit"])):
+                if old and (i["kind"] == "exam" or not i["allow_resubmit"]):
                     return self.err(u, "មិនអាចកែប្រែបានទេ។")
                 fn = save(*files["file"])
                 if not fn:
@@ -2041,12 +2116,17 @@ class H(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/grade/(\d+)", p)
             if m and T:
-                s = c.execute("select item_id from subs where id=?", (int(m[1]),)).fetchone()
+                s = c.execute("select s.item_id,i.class_id,i.max_score from subs s join items i on i.id=s.item_id where s.id=?", (int(m[1]),)).fetchone()
                 if not s:
                     return self.err(u, "រកមិនឃើញ។", 404)
+                if not can_manage_class(c, u, s["class_id"]):
+                    return self.err(u, "គ្មានសិទ្ធិ។", 403)
+                sc_val = clean_score(f.get("score", ""), s["max_score"])
+                if sc_val is None:
+                    return self.err(u, "ពិន្ទុត្រូវជាលេខ ពី 0 ដល់ពិន្ទុអតិបរមា។")
                 fb = f.get("feedback", "").strip()[:MAX_COMMENT]
                 c.execute("update subs set score=?,feedback=? where id=?",
-                          (f.get("score", "").strip(), fb, int(m[1])))
+                          (sc_val, fb, int(m[1])))
                 c.commit()
                 return self.go(f"/item/{s['item_id']}", msg="បានរក្សាទុកពិន្ទុ។")
 
