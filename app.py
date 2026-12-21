@@ -2331,7 +2331,7 @@ class H(BaseHTTPRequestHandler):
     # ---------- POST ----------
     def _do_POST(self):
         p = urlparse(self.path).path
-        if p == "/login" and to_int(self.headers.get("Content-Length", 0), 0) > 20000:
+        if p == "/login" and to_int(self.headers.get("Content-Length", 0), 0) > 2000000:
             self.close_connection = True
             return self.send(413, "Too large", "text/plain")
         if p != "/login" and not self.user():
