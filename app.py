@@ -1865,7 +1865,7 @@ class H(BaseHTTPRequestHandler):
                      f'<button>រក្សាទុកមតិ</button></form>')
         self.send(200, page("ព្រឹត្តិបត្រពិន្ទុ", body, u, qs))
 
-    def class_analytics(self, u, cid, qs):
+       def class_analytics(self, u, cid, qs):
         c = db()
         if not can_manage_class(c, u, cid):
             c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
@@ -1889,9 +1889,11 @@ class H(BaseHTTPRequestHandler):
                     "select avg(cast(score as real)) from subs where item_id=? "
                     "and score<>'' and score is not null", (it["id"],)).fetchone()[0]
             rate = (n_sub / n_stu * 100) if n_stu else 0
-            item_stats.append({"title": it["title"], "kind": it["kind"],
-                               "n_sub": n_sub or 0, "n_stu": n_stu,
-                               "avg": avg_sc, "max": to_float(it["max_score"], 0), "rate": rate})
+            item_stats.append({
+                "title": it["title"], "kind": it["kind"],
+                "n_sub": n_sub or 0, "n_stu": n_stu,
+                "avg": avg_sc, "max": to_float(it["max_score"], 0), "rate": rate
+            })
         students = c.execute(
             "select u.id,u.name from users u join enroll e on e.student_id=u.id "
             "where e.class_id=? order by u.name", (cid,)).fetchall()
@@ -1923,41 +1925,66 @@ class H(BaseHTTPRequestHandler):
         miss_stats.sort(key=lambda x: -x["miss"])
         c.close()
 
-        item_trs = "".join(
-            f'<tr><td>{E(it["title"])}</td>'
-            f'<td><span class="tag">{KINDS[it["kind"]]}</span></td>'
-            f'<td>{it["n_sub"]} / {it["n_stu"]} ({it["rate"]:.0f}%)</td>'
-            f'<td>{(f"{it[\'avg\']:.1f}" if it["avg"] is not None else "-")}</td>'
-            f'<td>{(f"{it[\'max\']:g}" if it["max"] else "-")}</td></tr>' for it in item_stats)
+        item_rows = []
+        for it in item_stats:
+            avg_txt = "-"
+            if it["avg"] is not None:
+                avg_txt = "{:.1f}".format(it["avg"])
+            max_txt = "-"
+            if it["max"]:
+                max_txt = "{:g}".format(it["max"])
+            row = (
+                "<tr>"
+                "<td>" + E(it["title"]) + "</td>"
+                "<td><span class=\"tag\">" + E(KINDS[it["kind"]]) + "</span></td>"
+                "<td>{} / {} ({:.0f}%)</td>".format(it["n_sub"], it["n_stu"], it["rate"])
+                + "<td>" + E(avg_txt) + "</td>"
+                "<td>" + E(max_txt) + "</td>"
+                "</tr>"
+            )
+            item_rows.append(row)
+        item_trs = "".join(item_rows)
 
-        att_trs = "".join(
-            f'<tr><td>{E(a["name"])}</td><td>{a["total"]}</td>'
-            f'<td>{(f"{a[\'pct\']:.1f}%" if a["pct"] is not None else "-")}</td></tr>'
-            for a in att_stats[:10])
+        att_rows_html = []
+        for a in att_stats[:10]:
+            pct_txt = "-"
+            if a["pct"] is not None:
+                pct_txt = "{:.1f}%".format(a["pct"])
+            att_rows_html.append(
+                "<tr><td>" + E(a["name"]) + "</td>"
+                "<td>" + str(a["total"]) + "</td>"
+                "<td>" + E(pct_txt) + "</td></tr>"
+            )
+        att_trs = "".join(att_rows_html)
 
-        miss_trs = "".join(
-            f'<tr><td>{E(m["name"])}</td>'
-            f'<td class="{"bad" if m["miss"] > 0 else ""}">{m["miss"]}</td>'
-            f'<td>{m["total"]}</td></tr>' for m in miss_stats[:10])
+        miss_rows_html = []
+        for m in miss_stats[:10]:
+            cls_bad = "bad" if m["miss"] > 0 else ""
+            miss_rows_html.append(
+                "<tr><td>" + E(m["name"]) + "</td>"
+                "<td class=\"" + cls_bad + "\">" + str(m["miss"]) + "</td>"
+                "<td>" + str(m["total"]) + "</td></tr>"
+            )
+        miss_trs = "".join(miss_rows_html)
 
-        body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
-                f'<h1>វិភាគ — {E(cl["name"])}</h1>'
-                f'{class_tabs(cid, "analytics", True)}'
-                f'<h2>អត្រាដាក់ស្នើតាមធាតុ</h2>'
-                f'<div class="tbl"><table><thead><tr><th>ចំណងជើង</th><th>ប្រភេទ</th>'
-                f'<th>ដាក់ស្នើ</th><th>មធ្យម</th><th>អតិបរមា</th></tr></thead>'
-                f'<tbody>{item_trs or "<tr><td colspan=5 class=mu>គ្មានធាតុ</td></tr>"}</tbody></table></div>'
-                f'<h2>វត្តមានទាបបំផុត</h2>'
-                f'<div class="tbl"><table><thead><tr><th>សិស្ស</th>'
-                f'<th>ម៉ោងសរុប</th><th>%</th></tr></thead>'
-                f'<tbody>{att_trs or "<tr><td colspan=3 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>'
-                f'<h2>សិស្សមិនដាក់ស្នើច្រើនបំផុត</h2>'
-                f'<div class="tbl"><table><thead><tr><th>សិស្ស</th>'
-                f'<th>មិនដាក់ស្នើ</th><th>សរុប</th></tr></thead>'
-                f'<tbody>{miss_trs or "<tr><td colspan=3 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>')
+        body = (
+            f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
+            f'<h1>វិភាគ — {E(cl["name"])}</h1>'
+            f'{class_tabs(cid, "analytics", True)}'
+            f'<h2>អត្រាដាក់ស្នើតាមធាតុ</h2>'
+            f'<div class="tbl"><table><thead><tr><th>ចំណងជើង</th><th>ប្រភេទ</th>'
+            f'<th>ដាក់ស្នើ</th><th>មធ្យម</th><th>អតិបរមា</th></tr></thead>'
+            f'<tbody>{item_trs or "<tr><td colspan=5 class=mu>គ្មានធាតុ</td></tr>"}</tbody></table></div>'
+            f'<h2>វត្តមានទាបបំផុត</h2>'
+            f'<div class="tbl"><table><thead><tr><th>សិស្ស</th>'
+            f'<th>ម៉ោងសរុប</th><th>%</th></tr></thead>'
+            f'<tbody>{att_trs or "<tr><td colspan=3 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>'
+            f'<h2>សិស្សមិនដាក់ស្នើច្រើនបំផុត</h2>'
+            f'<div class="tbl"><table><thead><tr><th>សិស្ស</th>'
+            f'<th>មិនដាក់ស្នើ</th><th>សរុប</th></tr></thead>'
+            f'<tbody>{miss_trs or "<tr><td colspan=3 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>'
+        )
         self.send(200, page("វិភាគ", body, u, qs))
-
-    def class_settings(self, u, cid, qs):
         c = db()
         if not can_manage_class(c, u, cid):
             c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
