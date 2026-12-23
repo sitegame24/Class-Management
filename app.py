@@ -20,7 +20,8 @@ MAX_MB = 25
 MAX_COMMENT = 4000
 ALLOWED = {"pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "jpg", "jpeg", "png", "txt", "mp4"}
 KINDS = {"lesson": "មេរៀន", "homework": "កិច្ចការផ្ទះ",
-         "exam": "ប្រឡង (Upload)", "quiz": "ប្រឡងអនឡាញ (Quiz)"}
+         "exam": "ប្រឡង (Upload)", "quiz": "ប្រឡងអនឡាញ (Quiz)",
+         "present": "បទបង្ហាញជាក្រុម"}
 INLINE_EXTS = {"pdf", "jpg", "jpeg", "png", "txt", "mp4"}
 MIME_TYPES = {"pdf": "application/pdf", "jpg": "image/jpeg", "jpeg": "image/jpeg",
               "png": "image/png", "txt": "text/plain; charset=utf-8", "mp4": "video/mp4"}
@@ -252,6 +253,10 @@ create table if not exists item_group_members(group_id int,student_id int,primar
         ensure_col(c, "items", col, defn)
     ensure_col(c, "subs", "group_id", "int default 0")
     ensure_col(c, "items", "shuffle", "int default 0")
+    ensure_col(c, "items", "rubric", "text default ''")
+    ensure_col(c, "classes", "w_present", "real default 0")
+    c.execute("create table if not exists present_scores(item_id int,student_id int,total text,"
+              "detail text,feedback text,absent int default 0,primary key(item_id,student_id))")
     ensure_col(c, "quiz_questions", "qtype", "text default 'mc'")
     ensure_col(c, "quiz_attempts", "late", "int default 0")
     for col, defn in [("csrf", "text default ''"), ("last_used", "text default ''")]:
@@ -341,6 +346,7 @@ def delete_item_data(c, iid):
     c.execute("delete from comments where item_id=?", (iid,))
     c.execute("delete from quiz_questions where item_id=?", (iid,))
     c.execute("delete from quiz_attempts where item_id=?", (iid,))
+    c.execute("delete from present_scores where item_id=?", (iid,))
     c.execute("delete from item_group_members where group_id in "
               "(select id from item_groups where item_id=?)", (iid,))
     c.execute("delete from item_groups where item_id=?", (iid,))
@@ -646,7 +652,7 @@ def item_groups_list(c, item_id):
 def class_tabs(cid, active, T):
     tabs = [("all", f"/class/{cid}", "ទាំងអស់")]
     for k, lbl in [("lesson", "មេរៀន"), ("homework", "កិច្ចការផ្ទះ"),
-                   ("exam", "ប្រឡង"), ("quiz", "Quiz")]:
+                   ("exam", "ប្រឡង"), ("quiz", "Quiz"), ("present", "បទបង្ហាញ")]:
         tabs.append((k, f"/class/{cid}?tab={k}", lbl))
     if T:
         tabs += [("gradebook", f"/class/{cid}/gradebook", "📊 ពិន្ទុ"),
@@ -669,7 +675,7 @@ def class_tabs(cid, active, T):
 def class_grades(c, cid):
     cl = c.execute("select * from classes where id=?", (cid,)).fetchone()
     items = c.execute(
-        "select * from items where class_id=? and kind in ('homework','exam','quiz') order by id asc",
+        "select * from items where class_id=? and kind in ('homework','exam','quiz','present') order by id asc",
         (cid,)).fetchall()
     students = c.execute(
         "select u.id,u.name from users u join enroll e on e.student_id=u.id "
@@ -695,18 +701,24 @@ def class_grades(c, cid):
         "where i.class_id=? and s.group_id > 0", (cid,)).fetchall():
         group_subs[(s["item_id"], s["group_id"])] = (s["score"] or "").strip()
 
+    present = {(r["student_id"], r["item_id"]): r["total"] for r in c.execute(
+        "select p.* from present_scores p join items i on i.id=p.item_id where i.class_id=?", (cid,))}
+
+    w_pr = to_float(cl["w_present"], 0)
     w_hw = to_float(cl["w_homework"], 0)
     w_qz = to_float(cl["w_quiz"], 0)
     w_ex = to_float(cl["w_exam"], 0)
-    use_w = (w_hw + w_qz + w_ex) > 0
-    weights = {"homework": w_hw, "quiz": w_qz, "exam": w_ex}
+    use_w = (w_hw + w_qz + w_ex + w_pr) > 0
+    weights = {"homework": w_hw, "quiz": w_qz, "exam": w_ex, "present": w_pr}
     pass_pct = to_float(cl["pass_pct"], 50)
     out = []
     for st in students:
-        by_kind = {"homework": [], "quiz": [], "exam": []}
+        by_kind = {"homework": [], "quiz": [], "exam": [], "present": []}
         sc_map = {}
         for it in items:
-            if it["is_group"]:
+            if it["kind"] == "present":
+                sc = present.get((st["id"], it["id"]), "")
+            elif it["is_group"]:
                 gid = group_member_map.get((it["id"], st["id"]))
                 sc = group_subs.get((it["id"], gid), "") if gid else ""
             else:
@@ -872,6 +884,53 @@ def restore_backup(data):
     c = db()
     c.execute("delete from sessions")
     c.commit(); c.close()
+
+
+# name | max points | g (same for the whole group) or i (each member)
+DEFAULT_RUBRIC = """ខ្លឹមសារ និងការស្រាវជ្រាវ|30|g
+ស្លាយ និងការរៀបចំ|20|g
+ការបកស្រាយ និងទំនុកចិត្ត|20|i
+ការឆ្លើយសំណួរ|20|i
+ការគ្រប់គ្រងពេលវេលា (១០-១៥ នាទី)|10|g"""
+
+
+def parse_rubric(text):
+    rows = []
+    for line in str(text or "").splitlines():
+        if not line.strip():
+            continue
+        parts = [x.strip() for x in line.split("|")]
+        mx = to_float(parts[1], 0) if len(parts) == 3 else 0
+        if len(parts) != 3 or not parts[0] or mx <= 0 or parts[2].lower() not in ("g", "i"):
+            return None
+        rows.append((parts[0], mx, parts[2].lower()))
+    return rows or None
+
+
+def get_rubric(it):
+    return parse_rubric(it["rubric"]) or parse_rubric(DEFAULT_RUBRIC)
+
+
+def sync_present(c):
+    for it in c.execute("select * from items where kind='present'").fetchall():
+        c.execute("update items set is_group=1,max_score=? where id=?",
+                  (f"{sum(r[1] for r in get_rubric(it)):g}", it["id"]))
+
+
+def present_result_html(c, it, sid):
+    rows = get_rubric(it)
+    r = c.execute("select * from present_scores where item_id=? and student_id=?",
+                  (it["id"], sid)).fetchone()
+    detail = json.loads(r["detail"]) if r else []
+    trs = "".join(
+        f'<tr><td>{E(n)}</td><td>{"ក្រុម" if k == "g" else "បុគ្គល"}</td>'
+        f'<td>{E(detail[i]) if detail else "-"} / {mx:g}</td></tr>' for i, (n, mx, k) in enumerate(rows))
+    result = ""
+    if r:
+        note = " (អវត្តមាន)" if r["absent"] else ""
+        result = f'<p><b>ពិន្ទុសរុប៖ {E(r["total"])} / {E(it["max_score"])}{note}</b></p><p>{E(r["feedback"])}</p>'
+    return (f'<h2>លក្ខខណ្ឌដាក់ពិន្ទុ</h2><div class="tbl"><table><thead><tr><th>លក្ខខណ្ឌ</th>'
+            f'<th>ប្រភេទ</th><th>ពិន្ទុ</th></tr></thead><tbody>{trs}</tbody></table></div>{result}')
 
 
 class H(BaseHTTPRequestHandler):
@@ -1107,6 +1166,9 @@ class H(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/item/(\d+)/quiz_take", p)
         if m:
             return self.quiz_take_page(u, int(m[1]), qs)
+        m = re.fullmatch(r"/item/(\d+)/present", p)
+        if m and is_staff(u):
+            return self.present_page(u, int(m[1]), qs)
         m = re.fullmatch(r"/item/(\d+)/groups", p)
         if m and is_staff(u):
             return self.item_groups_page(u, int(m[1]), qs)
@@ -1205,7 +1267,7 @@ class H(BaseHTTPRequestHandler):
             "join enroll e on e.class_id=cl.id and e.student_id=? "
             "left join subs s on s.item_id=i.id and s.student_id=? "
             "left join quiz_attempts a on a.item_id=i.id and a.student_id=? "
-            "where i.kind!='lesson' order by (i.due=''), i.due asc, i.id desc",
+            "where i.kind not in ('lesson','present') order by (i.due=''), i.due asc, i.id desc",
             (u["id"], u["id"], u["id"])).fetchall()
         c.close()
         now_s = now()
@@ -1443,7 +1505,7 @@ class H(BaseHTTPRequestHandler):
         cl = c.execute("select * from classes where id=?", (cid,)).fetchone()
         T = can_manage_class(c, u, cid)
         tab = (qs.get("tab", [""])[0] or "").strip()
-        if tab and tab not in ("lesson", "homework", "exam", "quiz"):
+        if tab and tab not in ("lesson", "homework", "exam", "quiz", "present"):
             tab = ""
         all_classes = [k for k in c.execute("select * from classes order by name").fetchall()
                        if member(c, u, k["id"])]
@@ -1637,13 +1699,17 @@ class H(BaseHTTPRequestHandler):
             "where i.class_id=? and (s.group_id is null or s.group_id=0)", (cid,)).fetchall():
             sub_ids[(s["student_id"], s["item_id"])] = s["id"]
         c.close()
-        use_w = (to_float(cl["w_homework"]) + to_float(cl["w_quiz"]) + to_float(cl["w_exam"])) > 0
+        use_w = sum(to_float(cl[k]) for k in ("w_homework", "w_quiz", "w_exam", "w_present")) > 0
         w_info = ""
         if use_w:
             w_info = (f'<div class="box" style="border-left:4px solid var(--a)">'
                       f'<b>ទម្ងន់ពិន្ទុ៖</b> កិច្ចការផ្ទះ {cl["w_homework"]:g} · '
                       f'Quiz {cl["w_quiz"]:g} · ប្រឡង {cl["w_exam"]:g} '
-                      f'<span class="mu">(សរុប {to_float(cl["w_homework"])+to_float(cl["w_quiz"])+to_float(cl["w_exam"]):g})</span></div>')
+                      f'· បទបង្ហាញ {cl["w_present"]:g} '
+                      f'<span class="mu">(សរុប {sum(to_float(cl[k]) for k in ("w_homework", "w_quiz", "w_exam", "w_present")):g})</span>'
+                      + ('<div class="bad">បទបង្ហាញមានទម្ងន់ ០ ដូច្នេះមិនរាប់ចូលមធ្យមទេ។ កែក្នុង ⚙️ កំណត់។</div>'
+                         if not cl["w_present"] and any(i["kind"] == "present" for i in items) else '')
+                      + '</div>')
         ths = ""
         for i in items:
             q = ' <span class="tag">Quiz</span>' if i["kind"] == "quiz" else ""
@@ -1658,7 +1724,7 @@ class H(BaseHTTPRequestHandler):
                 sid_sub = sub_ids.get((st["id"], i["id"]))
                 if i["kind"] == "quiz":
                     tds += f'<td>{E(sc) if sc else "-"}</td>'
-                elif i["is_group"]:
+                elif i["is_group"] or i["kind"] == "present":
                     tds += f'<td class="gb-group">{E(sc) if sc else "-"}</td>'
                 elif sid_sub:
                     tds += (f'<td><input type="text" name="sc_{sid_sub}" value="{E(sc)}" '
@@ -2123,6 +2189,8 @@ class H(BaseHTTPRequestHandler):
                 f'<input type="number" name="w_quiz" value="{cl["w_quiz"]:g}" min="0" step="0.1">'
                 f'<label>ទម្ងន់ប្រឡង</label>'
                 f'<input type="number" name="w_exam" value="{cl["w_exam"]:g}" min="0" step="0.1">'
+                f'<label>ទម្ងន់ បទបង្ហាញជាក្រុម</label>'
+                f'<input type="number" name="w_present" value="{cl["w_present"]:g}" min="0" step="0.1">'
                 f'<label>ភាគរយជាប់ (Pass %)</label>'
                 f'<input type="number" name="pass_pct" value="{cl["pass_pct"]:g}" min="0" max="100">'
                 f'<button>រក្សាទុកការកំណត់</button></form>'
@@ -2159,6 +2227,7 @@ class H(BaseHTTPRequestHandler):
                 + (f'<div class="row"><a href="/item/{iid}/edit">កែ</a>'
                    + (f'<a href="/item/{iid}/quiz_edit">សំណួរ Quiz</a>' if it["kind"] == "quiz" else '')
                    + (f'<a href="/item/{iid}/groups">ក្រុម</a>' if it["is_group"] else '')
+                   + (f'<a href="/item/{iid}/present">📝 ដាក់ពិន្ទុ</a>' if it["kind"] == "present" else '')
                    + f'<a href="/item/{iid}/export.csv">CSV</a></div>' if T else '')
                 + '</div>'
                 f'<div class="row"><span class="tag">{KINDS[it["kind"]]}</span>'
@@ -2395,6 +2464,9 @@ class H(BaseHTTPRequestHandler):
                               f'<th>សិស្ស</th><th>ពេលវេលា</th><th>ពិន្ទុ</th><th></th></tr></thead>'
                               f'<tbody>{trs}</tbody></table></div>')
 
+        if it["kind"] == "present" and not T:
+            quiz_box = present_result_html(c, it, u["id"])
+
         # ---- Comments ----
         cms = c.execute(
             "select cm.*,us.name uname,us.role urole from comments cm "
@@ -2584,6 +2656,93 @@ class H(BaseHTTPRequestHandler):
             f't=setInterval(f,1000);f();}})();</script>')
         self.send(200, page("ធ្វើ Quiz", body, u, qs))
 
+    def present_page(self, u, iid, qs):
+        c = db()
+        it = c.execute("select * from items where id=? and kind='present'", (iid,)).fetchone()
+        if not it or not can_manage_class(c, u, it["class_id"]):
+            c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
+        rows = get_rubric(it)
+        saved = {r["student_id"]: r for r in c.execute(
+            "select * from present_scores where item_id=?", (iid,))}
+        groups = item_groups_list(c, iid)
+        ungrouped = [r["name"] for r in c.execute(
+            "select u.id,u.name from users u join enroll e on e.student_id=u.id where e.class_id=? "
+            "and u.id not in (select m.student_id from item_group_members m join item_groups g "
+            "on g.id=m.group_id where g.item_id=?) order by u.name", (it["class_id"], iid))]
+        c.close()
+
+        def box(name, i, mx, val):
+            return (f'<label>{E(rows[i][0])} (/{mx:g})</label><input type="number" name="{name}" '
+                    f'value="{E(val)}" min="0" max="{mx:g}" step="0.5" style="width:110px">')
+
+        forms = ""
+        for g, members in groups:
+            details = {m["id"]: json.loads(saved[m["id"]]["detail"]) for m in members if m["id"] in saved}
+            # group marks come from any present member who has been graded
+            shared = next((d for sid, d in details.items() if not saved[sid]["absent"]), None)
+            inner = "".join(box(f"g_{i}", i, mx, shared[i] if shared else "")
+                            for i, (_, mx, k) in enumerate(rows) if k == "g")
+            for m in members:
+                old = saved.get(m["id"])
+                d = details.get(m["id"])
+                checked = "checked" if old and old["absent"] else ""
+                inner += (f'<div class="post-item"><b>{E(m["name"])}</b>'
+                          + (f' <span class="tag">{E(old["total"])}</span>' if old else '')
+                          + "".join(box(f"i_{m['id']}_{i}", i, mx, d[i] if d and not checked else "")
+                                    for i, (_, mx, k) in enumerate(rows) if k == "i")
+                          + f'<label><input type="checkbox" name="abs_{m["id"]}" value="1" {checked}> អវត្តមាន (០ ពិន្ទុ)</label>'
+                          f'<label>មតិកែលម្អ</label><input type="text" name="fb_{m["id"]}" '
+                          f'value="{E(old["feedback"] if old else "")}"></div>')
+            forms += (f'<form class="box" method="post" action="/item/{iid}/present/{g["id"]}">{csrf_field(u)}'
+                      f'<h2 style="margin-top:0">👥 {E(g["name"])}</h2>{inner}<button>រក្សាទុកក្រុមនេះ</button></form>')
+        warn = (f'<div class="box bad">មិនទាន់មានក្រុម៖ {E(", ".join(ungrouped))}</div>') if ungrouped else ""
+        rubric_text = it["rubric"] or DEFAULT_RUBRIC
+        body = (f'<p><a href="/item/{iid}">&larr; ត្រឡប់ក្រោយ</a></p><h1>ដាក់ពិន្ទុបទបង្ហាញ — {E(it["title"])}</h1>'
+                f'<p><a href="/item/{iid}/groups">បង្កើត / កែក្រុម</a></p>{warn}'
+                f'<form class="box" method="post" action="/item/{iid}/present/rubric">{csrf_field(u)}'
+                f'<label>លក្ខខណ្ឌ (មួយបន្ទាត់៖ ឈ្មោះ|ពិន្ទុ|g ឬ i)</label>'
+                f'<textarea name="rubric" rows="6">{E(rubric_text)}</textarea><button>រក្សាទុកលក្ខខណ្ឌ</button></form>'
+                f'{forms or "<p class=mu>មិនទាន់មានក្រុមទេ។</p>"}')
+        self.send(200, page("ដាក់ពិន្ទុបទបង្ហាញ", body, u, qs))
+
+    def present_save(self, u, iid, target, f):
+        c = db()
+        it = c.execute("select * from items where id=? and kind='present'", (iid,)).fetchone()
+        if not it or not can_manage_class(c, u, it["class_id"]):
+            c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
+        back = f"/item/{iid}/present"
+        if target == "rubric":
+            text = (_unlist(f.get("rubric")) or "").replace("\r", "").strip()
+            if c.execute("select 1 from present_scores where item_id=?", (iid,)).fetchone():
+                c.close(); return self.err(u, "មិនអាចកែលក្ខខណ្ឌបានទេ ព្រោះបានដាក់ពិន្ទុខ្លះហើយ។")
+            if not parse_rubric(text):
+                c.close(); return self.err(u, "ទម្រង់មិនត្រឹមត្រូវ។ ឧទាហរណ៍៖ ស្លាយ|20|g")
+            c.execute("update items set rubric=? where id=?", (text, iid))
+            sync_present(c)
+            c.commit(); c.close()
+            return self.go(back, msg="បានរក្សាទុកលក្ខខណ្ឌ។")
+        group = c.execute("select * from item_groups where id=? and item_id=?", (int(target), iid)).fetchone()
+        if not group:
+            c.close(); return self.err(u, "រកមិនឃើញក្រុម។", 404)
+        rows = get_rubric(it)
+        results = []
+        for m in get_group_members(c, group["id"]):
+            absent = 1 if f.get(f"abs_{m['id']}") else 0
+            values = []
+            for i, (_, mx, k) in enumerate(rows):
+                v = 0.0 if absent else to_float(f.get(f"g_{i}" if k == "g" else f"i_{m['id']}_{i}"), None)
+                if v is None or v < 0 or v > mx:
+                    c.close()
+                    return self.err(u, f"សូមបំពេញពិន្ទុឱ្យគ្រប់ និងមិនលើសកំណត់ ({m['name']})។")
+                values.append(f"{v:g}")
+            results.append((iid, m["id"], f"{sum(map(float, values)):g}", json.dumps(values),
+                            (_unlist(f.get(f"fb_{m['id']}")) or "")[:MAX_COMMENT], absent))
+        c.executemany("insert or replace into present_scores(item_id,student_id,total,detail,feedback,absent) "
+                      "values(?,?,?,?,?,?)", results)
+        log_act(c, u["id"], "present_grade", f"item_id={iid} group_id={group['id']}")
+        c.commit(); c.close()
+        return self.go(back, msg=f"បានរក្សាទុកពិន្ទុ {group['name']}។")
+
     def item_groups_page(self, u, iid, qs):
         c = db()
         it = c.execute("select * from items where id=?", (iid,)).fetchone()
@@ -2670,6 +2829,15 @@ class H(BaseHTTPRequestHandler):
                 w.writerow([csv_safe(r["name"]), r["submitted_at"] or "",
                             f'{r["score"]:.1f}' if r["score"] is not None else "",
                             f'{r["max_score"]:.1f}' if r["max_score"] is not None else ""])
+        elif it["kind"] == "present":
+            w.writerow(["Student", "Group", "Score", "Max", "Absent", "Feedback"])
+            for g, members in item_groups_list(c, iid):
+                for m in members:
+                    r = c.execute("select * from present_scores where item_id=? and student_id=?",
+                                  (iid, m["id"])).fetchone()
+                    w.writerow([csv_safe(m["name"]), csv_safe(g["name"]), r["total"] if r else "",
+                                it["max_score"], "yes" if r and r["absent"] else "",
+                                csv_safe(r["feedback"] if r else "")])
         elif it["is_group"]:
             w.writerow(["Group", "Members", "Submitted At", "Late", "File", "Score", "Feedback"])
             for g, members in item_groups_list(c, iid):
@@ -2938,7 +3106,7 @@ class H(BaseHTTPRequestHandler):
             name = (_unlist(f.get("name")) or "").strip()
             if name:
                 c.execute("update classes set name=? where id=?", (name, cid))
-            for k in ("w_homework", "w_quiz", "w_exam", "pass_pct"):
+            for k in ("w_homework", "w_quiz", "w_exam", "w_present", "pass_pct"):
                 v = to_float(f.get(k), None)
                 if v is not None and v >= 0:
                     c.execute(f"update classes set {k}=? where id=?", (v, cid))
@@ -3004,6 +3172,7 @@ class H(BaseHTTPRequestHandler):
                     "values(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)",
                     (tcid, kind, title, info, f_stored, fname, opens, due, ms,
                      allow_re, link, dur, pinned, is_group))
+            sync_present(c)
             c.commit(); c.close()
             return self.go(f"/class/{cid}", msg="បានបង្ហោះធាតុ។")
 
@@ -3045,6 +3214,7 @@ class H(BaseHTTPRequestHandler):
                 "duration_min=?,pinned=?,is_group=? where id=?",
                 (kind, title, info, stored, fname, opens, due, ms, allow_re,
                  sub_open, link, dur, pinned, is_group, iid))
+            sync_present(c)
             c.commit(); c.close()
             return self.go(f"/item/{iid}", msg="បានរក្សាទុក។")
 
@@ -3347,6 +3517,10 @@ class H(BaseHTTPRequestHandler):
             c.execute("delete from quiz_questions where id=?", (qid,))
             c.commit(); c.close()
             return self.go(f"/item/{it['id']}/quiz_edit")
+
+        m = re.fullmatch(r"/item/(\d+)/present/(rubric|\d+)", p)
+        if m:
+            return self.present_save(u, int(m[1]), m[2], f)
 
         # ---------- GROUPS ----------
         m = re.fullmatch(r"/item/(\d+)/groups/new", p)
@@ -3839,6 +4013,7 @@ class H(BaseHTTPRequestHandler):
                 rm_file(s["file"])
             c.execute("delete from subs where student_id=?", (sid,))
             c.execute("delete from quiz_attempts where student_id=?", (sid,))
+            c.execute("delete from present_scores where student_id=?", (sid,))
             c.execute("delete from item_views where student_id=?", (sid,))
             c.execute("delete from enroll where student_id=?", (sid,))
             c.execute("delete from attendance where student_id=?", (sid,))
