@@ -2683,7 +2683,8 @@ class H(BaseHTTPRequestHandler):
         saved = {r["student_id"]: r for r in c.execute(
             "select * from present_scores where item_id=?", (iid,))}
         groups = item_groups_list(c, iid)
-        ungrouped = [r["name"] for r in c.execute(
+        enrolled = c.execute("select count(*) from enroll where class_id=?", (it["class_id"],)).fetchone()[0]
+        ungrouped = [r for r in c.execute(
             "select u.id,u.name from users u join enroll e on e.student_id=u.id where e.class_id=? "
             "and u.id not in (select m.student_id from item_group_members m join item_groups g "
             "on g.id=m.group_id where g.item_id=?) order by u.name", (it["class_id"], iid))]
@@ -2711,9 +2712,22 @@ class H(BaseHTTPRequestHandler):
                           + f'<label><input type="checkbox" name="abs_{m["id"]}" value="1" {checked}> អវត្តមាន (០ ពិន្ទុ)</label>'
                           f'<label>មតិកែលម្អ</label><input type="text" name="fb_{m["id"]}" '
                           f'value="{E(old["feedback"] if old else "")}"></div>')
+            add = "".join(f'<label><input type="checkbox" name="student_id" value="{s["id"]}"> {E(s["name"])}</label>'
+                          for s in ungrouped)
+            if add:
+                forms += (f'<form class="box" method="post" action="/item/{iid}/groups/{g["id"]}/assign">{csrf_field(u)}'
+                          f'<b>➕ បន្ថែមសិស្សទៅ {E(g["name"])}</b>{add}'
+                          f'<input type="hidden" name="back" value="present"><button class="sm">បន្ថែមសិស្ស</button></form>')
+            if not members:
+                forms += (f'<div class="box warn-txt">{E(g["name"])} មិនទាន់មានសមាជិកទេ។ '
+                          f'ត្រូវបន្ថែមសិស្សជាមុន ទើបដាក់ពិន្ទុបាន។</div>')
+                continue
             forms += (f'<form class="box" method="post" action="/item/{iid}/present/{g["id"]}">{csrf_field(u)}'
-                      f'<h2 style="margin-top:0">👥 {E(g["name"])}</h2>{inner}<button>រក្សាទុកក្រុមនេះ</button></form>')
-        warn = (f'<div class="box bad">មិនទាន់មានក្រុម៖ {E(", ".join(ungrouped))}</div>') if ungrouped else ""
+                      f'<h2 style="margin-top:0">👥 {E(g["name"])}</h2>{inner}<div style="margin-top:12px"><button>រក្សាទុកក្រុមនេះ</button></div></form>')
+        warn = (f'<div class="box bad">មិនទាន់មានក្រុម៖ {E(", ".join(r["name"] for r in ungrouped))}</div>') if ungrouped else ""
+        if not enrolled:
+            warn = (f'<div class="box bad">ថ្នាក់នេះមិនទាន់មានសិស្សទេ។ '
+                    f'<a href="/class/{it["class_id"]}/students">បញ្ចូលសិស្សក្នុងថ្នាក់</a> ជាមុន។</div>')
         rubric_text = it["rubric"] or DEFAULT_RUBRIC
         body = (f'<p><a href="/item/{iid}">&larr; ត្រឡប់ក្រោយ</a></p><h1>ដាក់ពិន្ទុបទបង្ហាញ — {E(it["title"])}</h1>'
                 f'<p><a href="/item/{iid}/groups">បង្កើត / កែក្រុម</a></p>{warn}'
@@ -2811,6 +2825,9 @@ class H(BaseHTTPRequestHandler):
                 f'{remove_btns or "<span class=mu>គ្មាន</span>"}</div>'
                 f'{assign_form}</div>')
 
+        if not students:
+            groups_html = (f'<div class="box bad">ថ្នាក់នេះមិនទាន់មានសិស្សទេ។ '
+                           f'<a href="/class/{it["class_id"]}/students">បញ្ចូលសិស្សក្នុងថ្នាក់</a> ជាមុន។</div>') + groups_html
         new_group_form = (
             f'<form class="box" method="post" action="/item/{iid}/groups/new">{csrf_field(u)}'
             f'<b>បង្កើតក្រុមថ្មី</b>'
@@ -3595,7 +3612,8 @@ class H(BaseHTTPRequestHandler):
                     (gid, sid))
                 added += 1
             c.commit(); c.close()
-            return self.go(f"/item/{iid}/groups", msg=f"បានបន្ថែមសិស្ស {added} នាក់។")
+            back = "present" if _unlist(f.get("back")) == "present" else "groups"
+            return self.go(f"/item/{iid}/{back}", msg=f"បានបន្ថែមសិស្ស {added} នាក់។")
 
         m = re.fullmatch(r"/item/(\d+)/groups/(\d+)/remove", p)
         if m:
