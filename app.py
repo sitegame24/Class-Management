@@ -462,6 +462,9 @@ button{border-radius:8px}
 .tabs{border-bottom:0;gap:6px;flex-wrap:wrap;background:var(--s);border:1px solid var(--ln);border-radius:12px;padding:6px}
 .tab{border:0;border-radius:8px}
 .tab.active{background:var(--a);color:#fff!important}
+a.secondary,a.sm{display:inline-flex;align-items:center;padding:5px 12px;border:1px solid var(--ln);border-radius:8px;background:var(--bg);text-decoration:none;font-size:.84rem;white-space:nowrap}
+a.secondary:hover,a.sm:hover{border-color:var(--a)}
+a > button{margin-top:0}
 .sf{display:inline-block;vertical-align:bottom;margin:0 16px 8px 0}
 @media(max-width:640px){header{position:static;padding:10px 14px}.nav-links{flex-wrap:nowrap;overflow-x:auto;width:100%}.nav-links>*{flex:none;white-space:nowrap}.tbl td .row{flex-wrap:nowrap}.grid{grid-template-columns:1fr}.tabs{flex-wrap:nowrap;overflow-x:auto}td,th{padding:8px}}
 @media print{
@@ -514,9 +517,12 @@ UI_JS = """
   window.setAllAttendance = function(val){
     document.querySelectorAll('select[name^="st_"]').forEach(s => { s.value = val; });
   };
+  window.addEventListener('pageshow', function(){
+    document.querySelectorAll('button[data-locked]').forEach(b => { b.disabled = false; delete b.dataset.locked; });
+  });
   document.addEventListener('submit', function(ev){
     const form = ev.target;
-    if (!form || form.dataset.noLock === '1') return;
+    if (!form || ev.defaultPrevented || form.dataset.noLock === '1') return;
     const btn = form.querySelector('button[type="submit"], button:not([type])');
     if (btn && !btn.dataset.locked) {
       btn.dataset.locked = '1';
