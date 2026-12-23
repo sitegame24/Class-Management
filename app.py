@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Student portal — Class-focused edition.
 Run: python3 app.py [port]   (Python 3.9+; Windows: pip install tzdata)"""
-import os, re, sys, math, csv, io, json, time, hmac, uuid, html, sqlite3, secrets, hashlib, zipfile
+import os, re, sys, math, csv, io, json, time, random, shutil, tempfile, unicodedata, hmac, uuid, html, sqlite3, secrets, hashlib, zipfile
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -251,6 +251,9 @@ create table if not exists item_group_members(group_id int,student_id int,primar
                       ("pinned", "int default 0"), ("is_group", "int default 0")]:
         ensure_col(c, "items", col, defn)
     ensure_col(c, "subs", "group_id", "int default 0")
+    ensure_col(c, "items", "shuffle", "int default 0")
+    ensure_col(c, "quiz_questions", "qtype", "text default 'mc'")
+    ensure_col(c, "quiz_attempts", "late", "int default 0")
     for col, defn in [("csrf", "text default ''"), ("last_used", "text default ''")]:
         ensure_col(c, "sessions", col, defn)
     for col, defn in [("teacher_id", "int default 0"), ("join_code", "text default ''"),
@@ -561,7 +564,7 @@ def member(c, u, cid):
     if is_admin(u):
         return True
     if u["role"] == "teacher":
-        if not cl["teacher_id"] or cl["teacher_id"] == u["id"]:
+        if cl["teacher_id"] == u["id"]:
             return True
         return bool(c.execute("select 1 from class_teachers where class_id=? and teacher_id=?",
                               (cid, u["id"])).fetchone())
@@ -748,6 +751,129 @@ def class_grades(c, cid):
 
 
 # ============== HTTP Handler ==============
+QUIZ_GRACE_SEC = 60  # allowance for slow networks
+MAX_RESTORE_MB = 500
+QUIZ_CSV_HEAD = ["type", "question", "a", "b", "c", "d", "correct", "points"]
+
+
+def norm_answer(v):
+    s = unicodedata.normalize("NFC", str(v or "")).replace("\u200b", "")
+    return " ".join(s.split()).casefold()
+
+
+def quiz_seconds_left(it, att):
+    started = parse_dt(att["started_at"])
+    if not started:
+        return it["duration_min"] * 60
+    return int(it["duration_min"] * 60 - (datetime.now(TZ) - started).total_seconds())
+
+
+def parse_question(qtype, q, a, b, cc, d, correct, points):
+    """Return (row, error). row = (qtype,q,a,b,c,d,correct_idx,points)."""
+    qtype = (qtype or "mc").strip().lower()
+    q, a, b, cc, d = [(x or "").strip() for x in (q, a, b, cc, d)]
+    correct = (correct or "").strip()
+    pts = to_float(points, None) if str(points or "").strip() else 1.0
+    if not q:
+        return None, "ខ្វះសំណួរ"
+    if pts is None or pts <= 0:
+        return None, "ពិន្ទុមិនត្រឹមត្រូវ"
+    if qtype == "tf":
+        key = correct.lower()
+        if key in ("true", "t", "ត្រូវ", "a", "0"):
+            ci = 0
+        elif key in ("false", "f", "ខុស", "b", "1"):
+            ci = 1
+        else:
+            return None, "ចម្លើយត្រូវតែជា true ឬ false"
+        return ("tf", q, "ត្រូវ", "ខុស", "", "", ci, pts), None
+    if qtype == "short":
+        answers = "|".join(x.strip() for x in correct.split("|") if x.strip())
+        if not answers:
+            return None, "ខ្វះចម្លើយត្រឹមត្រូវ"
+        return ("short", q, answers, "", "", "", 0, pts), None
+    if qtype != "mc":
+        return None, "ប្រភេទត្រូវតែជា mc, tf ឬ short"
+    if not a or not b:
+        return None, "ត្រូវមានជម្រើស A និង B"
+    key = correct.upper()
+    idx = {"A": 0, "B": 1, "C": 2, "D": 3, "0": 0, "1": 1, "2": 2, "3": 3}.get(key)
+    if idx is None or not (a, b, cc, d)[idx]:
+        return None, "ចម្លើយត្រូវតែជា A-D ហើយជម្រើសនោះមិនទទេ"
+    return ("mc", q, a, b, cc, d, idx, pts), None
+
+
+def insert_question(c, iid, row):
+    c.execute("insert into quiz_questions(item_id,qtype,q,opt_a,opt_b,opt_c,opt_d,correct_idx,points) "
+              "values(?,?,?,?,?,?,?,?,?)", (iid,) + row)
+
+
+def snapshot_db(dest):
+    """Consistent copy of the live database, including data still in the WAL file."""
+    src, out = sqlite3.connect(DB), sqlite3.connect(dest)
+    try:
+        src.backup(out)
+    finally:
+        src.close(); out.close()
+
+
+def write_backup_zip(target):
+    with tempfile.TemporaryDirectory() as td:
+        snap = os.path.join(td, "portal.db")
+        snapshot_db(snap)
+        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(snap, "portal.db")
+            for fn in os.listdir(UP):
+                p = os.path.join(UP, fn)
+                if os.path.isfile(p):
+                    zf.write(p, f"uploads/{fn}")
+
+
+def restore_backup(data):
+    """Validate a backup ZIP, save a safety copy, then restore. Raises ValueError."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise ValueError("ឯកសារមិនមែនជា ZIP")
+    with zf, tempfile.TemporaryDirectory() as td:
+        if sum(i.file_size for i in zf.infolist()) > 4 * MAX_RESTORE_MB * 1024 * 1024:
+            raise ValueError("ទិន្នន័យក្នុង ZIP ធំពេក")
+        if "portal.db" not in zf.namelist() or zf.testzip() is not None:
+            raise ValueError("Backup ខូច ឬគ្មាន portal.db")
+        new_db = os.path.join(td, "portal.db")
+        with zf.open("portal.db") as r, open(new_db, "wb") as w:
+            shutil.copyfileobj(r, w)
+        try:
+            src = sqlite3.connect(new_db)
+            try:
+                ok = src.execute("pragma integrity_check").fetchone()[0] == "ok"
+                ok = ok and src.execute("select 1 from users where role='admin'").fetchone()
+                for t in ("classes", "items", "subs", "enroll", "settings", "sessions"):
+                    src.execute(f"select 1 from {t} limit 1")
+            finally:
+                src.close()
+        except sqlite3.Error:
+            ok = False
+        if not ok:
+            raise ValueError("Database ក្នុង Backup មិនត្រឹមត្រូវ")
+        stamp = datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
+        write_backup_zip(os.path.join(DATA_DIR, f"pre_restore_{stamp}.zip"))
+        for name in zf.namelist():
+            m = re.fullmatch(r"uploads/([A-Za-z0-9_-]+\.[A-Za-z0-9]+)", name)
+            if m:
+                with zf.open(name) as r, open(os.path.join(UP, m[1]), "wb") as w:
+                    shutil.copyfileobj(r, w)
+        src, live = sqlite3.connect(new_db), sqlite3.connect(DB)
+        try:
+            src.backup(live)
+        finally:
+            src.close(); live.close()
+    init()
+    c = db()
+    c.execute("delete from sessions")
+    c.commit(); c.close()
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30
@@ -825,9 +951,9 @@ class H(BaseHTTPRequestHandler):
                              f'<h1>មិនអាចដំណើរការបានទេ</h1><p>{E(msg)}</p>'
                              '<p><a href="javascript:history.back()">ត្រឡប់ក្រោយ</a></p>', u))
 
-    def form(self):
+    def form(self, max_mb=None):
         n = to_int(self.headers.get("Content-Length", 0), 0)
-        if n > max_upload_mb() * 1024 * 1024 + 200000:
+        if n > (max_mb or max_upload_mb()) * 1024 * 1024 + 200000:
             self.close_connection = True
             return None
         raw = self.rfile.read(max(0, n))
@@ -923,6 +1049,13 @@ class H(BaseHTTPRequestHandler):
             return self.logs_page(u, qs)
         if p == "/join":
             return self.join_page(u, qs)
+        if p == "/quiz_template.csv" and is_staff(u):
+            text = ("\ufeff" + ",".join(QUIZ_CSV_HEAD) + "\r\n"
+                    "mc,2 + 2 = ?,3,4,5,,B,1\r\n"
+                    "tf,ភ្នំពេញជារាជធានីកម្ពុជា,,,,,true,1\r\n"
+                    "short,5 x 5 = ?,,,,,25|២៥,2\r\n")
+            return self.send(200, text, "text/csv; charset=utf-8",
+                             [("Content-Disposition", 'attachment; filename="quiz_template.csv"')])
         m = re.fullmatch(r"/class/(\d+)", p)
         if m:
             return self.classpage(u, int(m[1]), qs)
@@ -2247,14 +2380,19 @@ class H(BaseHTTPRequestHandler):
         if T and it["kind"] == "quiz":
             atts = c.execute(
                 "select a.*,us.name sname from quiz_attempts a join users us on us.id=a.student_id "
-                "where a.item_id=? and a.submitted_at<>'' order by us.name", (iid,)).fetchall()
+                "where a.item_id=? order by us.name", (iid,)).fetchall()
             if atts:
                 trs = "".join(
                     f'<tr><td>{E(a["sname"])}</td><td>{nice(a["submitted_at"])}</td>'
-                    f'<td>{a["score"]:.1f} / {a["max_score"]:.1f}</td></tr>' for a in atts)
+                    f'<td>{a["score"]:.1f} / {a["max_score"]:.1f}'
+                    f'{" <span class=bad>ហួសម៉ោង</span>" if a["late"] else ""}</td>'
+                    f'<td><form method="post" action="/item/{iid}/quiz_reset" '
+                    f'onsubmit="return confirm(\'លុបលទ្ធផល ហើយឱ្យធ្វើម្តងទៀត?\');">{csrf_field(u)}'
+                    f'<input type="hidden" name="student_id" value="{a["student_id"]}">'
+                    f'<button class="secondary sm">ឱ្យធ្វើម្តងទៀត</button></form></td></tr>' for a in atts)
                 subs_html += (f'<h2>លទ្ធផល Quiz ({len(atts)})</h2>'
                               f'<div class="tbl"><table><thead><tr>'
-                              f'<th>សិស្ស</th><th>ពេលវេលា</th><th>ពិន្ទុ</th></tr></thead>'
+                              f'<th>សិស្ស</th><th>ពេលវេលា</th><th>ពិន្ទុ</th><th></th></tr></thead>'
                               f'<tbody>{trs}</tbody></table></div>')
 
         # ---- Comments ----
@@ -2345,35 +2483,54 @@ class H(BaseHTTPRequestHandler):
         c.close()
         qhtml = ""
         for q in qs_rows:
-            opts = [q["opt_a"], q["opt_b"], q["opt_c"], q["opt_d"]]
-            oh = ""
-            for idx, o in enumerate(opts):
-                if o:
-                    mark = ' <span class="ok">✓</span>' if idx == q["correct_idx"] else ''
-                    oh += f'<div>{"ABCD"[idx]}. {E(o)}{mark}</div>'
+            if q["qtype"] == "short":
+                oh = f'<div class="ok">ចម្លើយ៖ {E(q["opt_a"].replace("|", " / "))}</div>'
+            else:
+                oh = ""
+                for idx, o in enumerate([q["opt_a"], q["opt_b"], q["opt_c"], q["opt_d"]]):
+                    if o:
+                        mark = ' <span class="ok">✓</span>' if idx == q["correct_idx"] else ''
+                        oh += f'<div>{"ABCD"[idx]}. {E(o)}{mark}</div>'
             qhtml += (f'<div class="box"><div class="row" style="justify-content:space-between">'
                       f'<b>សំណួរ៖ {E(q["q"])}</b>'
                       f'<form method="post" action="/quiz_questions/{q["id"]}/delete" '
                       f'style="display:inline" onsubmit="return confirm(\'លុប?\');">'
                       f'{csrf_field(u)}<button class="danger sm">លុប</button></form></div>'
                       f'{oh}<div class="mu">ពិន្ទុ៖ {q["points"]:g}</div></div>')
+        checked = "checked" if it["shuffle"] else ""
         body = (
             f'<p><a href="/item/{iid}">&larr; ត្រឡប់ទៅ Quiz</a></p>'
             f'<h1>កែសំណួរ Quiz — {E(it["title"])}</h1>'
+            f'<form class="box" method="post" action="/item/{iid}/quiz_shuffle">{csrf_field(u)}'
+            f'<label><input type="checkbox" name="shuffle" value="1" {checked}> សាប់លំដាប់សំណួរ និងចម្លើយ</label>'
+            f'<button class="sm">រក្សាទុក</button></form>'
             f'{qhtml or "<p class=mu>មិនទាន់មានសំណួរទេ។</p>"}'
             f'<form class="box" method="post" action="/item/{iid}/quiz_questions/add">{csrf_field(u)}'
             f'<b>បន្ថែមសំណួរថ្មី</b>'
+            f'<label>ប្រភេទ</label><select name="qtype" id="qtype">'
+            f'<option value="mc">ពហុជ្រើសរើស</option><option value="tf">ត្រូវ / ខុស</option>'
+            f'<option value="short">ចម្លើយខ្លី</option></select>'
             f'<label>សំណួរ</label><textarea name="q" required></textarea>'
-            f'<label>ជម្រើស A</label><input type="text" name="opt_a" required>'
-            f'<label>ជម្រើស B</label><input type="text" name="opt_b" required>'
+            f'<div data-for="mc">'
+            f'<label>ជម្រើស A</label><input type="text" name="opt_a">'
+            f'<label>ជម្រើស B</label><input type="text" name="opt_b">'
             f'<label>ជម្រើស C</label><input type="text" name="opt_c">'
             f'<label>ជម្រើស D</label><input type="text" name="opt_d">'
-            f'<label>ចម្លើយត្រឹមត្រូវ</label>'
-            f'<select name="correct_idx">'
-            f'<option value="0">A</option><option value="1">B</option>'
-            f'<option value="2">C</option><option value="3">D</option></select>'
+            f'<label>ចម្លើយត្រឹមត្រូវ</label><select name="correct_idx">'
+            f'<option value="A">A</option><option value="B">B</option>'
+            f'<option value="C">C</option><option value="D">D</option></select></div>'
+            f'<div data-for="tf"><label>ចម្លើយត្រឹមត្រូវ</label><select name="correct_tf">'
+            f'<option value="true">ត្រូវ</option><option value="false">ខុស</option></select></div>'
+            f'<div data-for="short"><label>ចម្លើយដែលទទួលយក (ច្រើនចម្លើយ ខណ្ឌដោយ | )</label>'
+            f'<input type="text" name="correct_short"></div>'
             f'<label>ពិន្ទុ</label><input type="number" name="points" value="1" min="0.5" step="0.5" style="width:100px">'
-            f'<button>បន្ថែមសំណួរ</button></form>')
+            f'<button>បន្ថែមសំណួរ</button></form>'
+            f'<form class="box" method="post" action="/item/{iid}/quiz_import" enctype="multipart/form-data">{csrf_field(u)}'
+            f'<b>Import សំណួរពី CSV (UTF-8)</b> <a href="/quiz_template.csv">ទាញយកគំរូ</a>'
+            f'<input type="file" name="file" accept=".csv" required><button>Import</button></form>'
+            f'<script>(function(){{const s=document.getElementById("qtype");function f(){{'
+            f'document.querySelectorAll("[data-for]").forEach(d=>d.hidden=d.dataset.for!==s.value);}}'
+            f's.addEventListener("change",f);f();}})();</script>')
         self.send(200, page("កែសំណួរ Quiz", body, u, qs))
 
     def quiz_take_page(self, u, iid, qs):
@@ -2387,43 +2544,44 @@ class H(BaseHTTPRequestHandler):
                         (iid, u["id"])).fetchone()
         if not att or att["submitted_at"]:
             c.close(); return self.go(f"/item/{iid}")
-        started = parse_dt(att["started_at"]) if att["started_at"] else None
-        if started:
-            elapsed = (datetime.now(TZ) - started).total_seconds() / 60
-            left = int(it["duration_min"] - elapsed)
-            if left <= 0:
-                c.close(); return self.go(f"/item/{iid}", msg="អស់ម៉ោងហើយ!")
-        else:
-            left = it["duration_min"]
-        qs_rows = c.execute("select * from quiz_questions where item_id=? order by id",
-                            (iid,)).fetchall()
+        left = quiz_seconds_left(it, att)
+        if left <= 0:
+            c.close(); return self.go(f"/item/{iid}", msg="អស់ម៉ោងហើយ!")
+        qs_rows = list(c.execute("select * from quiz_questions where item_id=? order by id",
+                                 (iid,)).fetchall())
         c.close()
         if not qs_rows:
             return self.go(f"/item/{iid}", msg="Quiz មិនទាន់មានសំណួរ។")
+        # seeded per student, so the order stays the same after a page reload
+        rng = random.Random(f"{iid}-{u['id']}")
+        if it["shuffle"]:
+            rng.shuffle(qs_rows)
         qforms = ""
         for i, q in enumerate(qs_rows, 1):
-            opts = [("A", q["opt_a"]), ("B", q["opt_b"]), ("C", q["opt_c"]), ("D", q["opt_d"])]
-            oh = "".join(
-                f'<label style="display:block;margin:4px 0">'
-                f'<input type="radio" name="q_{q["id"]}" value="{idx}" required> '
-                f'{letter}. {E(opt)}</label>'
-                for idx, (letter, opt) in enumerate(opts) if opt)
+            if q["qtype"] == "short":
+                oh = f'<input type="text" name="q_{q["id"]}" maxlength="200" autocomplete="off">'
+            else:
+                opts = [(idx, o) for idx, o in enumerate(
+                    [q["opt_a"], q["opt_b"], q["opt_c"], q["opt_d"]]) if o]
+                if it["shuffle"] and q["qtype"] == "mc":
+                    rng.shuffle(opts)
+                oh = "".join(
+                    f'<label style="display:block;margin:4px 0">'
+                    f'<input type="radio" name="q_{q["id"]}" value="{idx}" required> '
+                    f'{"ABCD"[n]}. {E(o)}</label>' for n, (idx, o) in enumerate(opts))
             qforms += (f'<div class="box"><b>{i}. {E(q["q"])}</b><div>{oh}</div>'
                        f'<div class="mu">ពិន្ទុ៖ {q["points"]:g}</div></div>')
         body = (
             f'<h1>{E(it["title"])}</h1>'
-            f'<div class="timer-box" id="quiz-timer">⏱️ ម៉ោងនៅសល់៖ <span id="t-left">{left}</span> នាទី</div>'
+            f'<div class="timer-box" id="quiz-timer">⏱️ ម៉ោងនៅសល់៖ <span id="t-left"></span></div>'
             f'<form method="post" action="/item/{iid}/quiz_submit" id="quiz-form" data-no-lock="1">'
             f'{csrf_field(u)}{qforms}'
             f'<button>ដាក់ស្នើចម្លើយ</button></form>'
-            f'<script>'
-            f'(function(){{let s={left}*60;const el=document.getElementById("t-left");'
-            f'const t=setInterval(function(){{s--;if(s<=0){{clearInterval(t);'
-            f'document.getElementById("quiz-form").submit();return;}}'
-            f'const m=Math.floor(s/60),sec=s%60;'
-            f'el.textContent=m+":"+(sec<10?"0":"")+sec;}},1000);'
-            f'}})();'
-            f'</script>')
+            f'<script>(function(){{const end=Date.now()+{left}*1000;const el=document.getElementById("t-left");'
+            f'let t;function f(){{const s=Math.max(0,Math.round((end-Date.now())/1000));'
+            f'el.textContent=Math.floor(s/60)+":"+String(s%60).padStart(2,"0");'
+            f'if(s<=0){{clearInterval(t);document.getElementById("quiz-form").submit();}}}}'
+            f't=setInterval(f,1000);f();}})();</script>')
         self.send(200, page("ធ្វើ Quiz", body, u, qs))
 
     def item_groups_page(self, u, iid, qs):
@@ -2624,6 +2782,11 @@ class H(BaseHTTPRequestHandler):
             f'<h1>បម្រុងទុក និងស្តារ</h1>'
             f'<div class="box"><p>ទាញយក ZIP ដែលមានទាំង database និងឯកសារ uploads។</p>'
             f'<p><a href="/backup/download.zip"><button class="secondary">ទាញយក Backup ZIP</button></a></p></div>'
+            f'<form class="box" method="post" action="/backup/restore" enctype="multipart/form-data">{csrf_field(u)}'
+            f'<b>ស្តារពី Backup ZIP</b><p class="bad">ទិន្នន័យបច្ចុប្បន្ននឹងត្រូវជំនួស ហើយគ្រប់គ្នាត្រូវចូលម្តងទៀត។</p>'
+            f'<input type="file" name="file" accept=".zip" required>'
+            f'<label>វាយពាក្យ RESTORE ដើម្បីបញ្ជាក់</label><input type="text" name="confirm" required>'
+            f'<button class="danger">ស្តារទិន្នន័យ</button></form>'
             f'<h2>ស្ថិតិទិន្នន័យ</h2>'
             f'<div class="tbl"><table><thead><tr><th>តារាង</th>'
             f'<th>ចំនួនកំណត់ត្រា</th></tr></thead><tbody>{trs}</tbody></table></div>')
@@ -2631,14 +2794,7 @@ class H(BaseHTTPRequestHandler):
 
     def download_backup_zip(self, u):
         buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            if os.path.isfile(DB):
-                zf.write(DB, "portal.db")
-            if os.path.isdir(UP):
-                for fn in os.listdir(UP):
-                    p = os.path.join(UP, fn)
-                    if os.path.isfile(p):
-                        zf.write(p, f"uploads/{fn}")
+        write_backup_zip(buf)
         self.send(200, buf.getvalue(), "application/zip",
                   [("Content-Disposition", 'attachment; filename="portal_backup.zip"')])
 
@@ -2674,12 +2830,24 @@ class H(BaseHTTPRequestHandler):
         if not u:
             return self.go("/login")
 
-        res = self.form()
+        big = MAX_RESTORE_MB if p == "/backup/restore" and is_admin(u) else None
+        res = self.form(big)
         if res is None:
             return self.err(u, "ទំហំធំពេក។", 413)
         f, files = res
         if not self.valid_csrf(u, f):
             return self.err(u, "សំណើមិនត្រឹមត្រូវ (CSRF)។", 403)
+
+        if p == "/backup/restore":
+            if not is_admin(u):
+                return self.err(u, "គ្មានសិទ្ធិ។", 403)
+            if (_unlist(f.get("confirm")) or "").strip() != "RESTORE" or "file" not in files:
+                return self.err(u, "សូមជ្រើសឯកសារ ZIP ហើយវាយ RESTORE។")
+            try:
+                restore_backup(files["file"][1])
+            except ValueError as e:
+                return self.err(u, str(e))
+            return self.go("/login")
 
         # ---------- LOGOUT ----------
         if p == "/logout":
@@ -3077,10 +3245,16 @@ class H(BaseHTTPRequestHandler):
             score = 0.0
             max_score = 0.0
             answers = {}
+            late = 1 if quiz_seconds_left(it, att) < -QUIZ_GRACE_SEC else 0
             for q in qs_rows:
                 max_score += q["points"]
                 chosen = _unlist(f.get(f"q_{q['id']}"))
-                if chosen != "":
+                if q["qtype"] == "short":
+                    text = str(chosen)[:200]
+                    answers[str(q["id"])] = text
+                    if norm_answer(text) and norm_answer(text) in map(norm_answer, q["opt_a"].split("|")):
+                        score += q["points"]
+                elif chosen != "":
                     try:
                         chosen_idx = int(chosen)
                         answers[str(q["id"])] = chosen_idx
@@ -3088,12 +3262,16 @@ class H(BaseHTTPRequestHandler):
                             score += q["points"]
                     except ValueError:
                         pass
+            if late:
+                score = 0.0
             c.execute(
-                "update quiz_attempts set answers_json=?,score=?,max_score=?,submitted_at=? "
+                "update quiz_attempts set answers_json=?,score=?,max_score=?,submitted_at=?,late=? "
                 "where id=?",
-                (json.dumps(answers), score, max_score, now(), att["id"]))
+                (json.dumps(answers), score, max_score, now(), late, att["id"]))
             log_act(c, u["id"], "quiz_submit", f"item_id={iid} score={score}/{max_score}")
             c.commit(); c.close()
+            if late:
+                return self.go(f"/item/{iid}", msg="ផ្ញើហួសម៉ោង ពិន្ទុមិនត្រូវបានរាប់។ សូមទាក់ទងគ្រូ។")
             return self.go(f"/item/{iid}", msg=f"បានដាក់ស្នើ! ពិន្ទុ៖ {score:.1f} / {max_score:.1f}")
 
         # ---------- QUIZ questions add ----------
@@ -3104,22 +3282,57 @@ class H(BaseHTTPRequestHandler):
             it = c.execute("select * from items where id=?", (iid,)).fetchone()
             if not it or not can_manage_class(c, u, it["class_id"]):
                 c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
-            q = (_unlist(f.get("q")) or "").strip()
-            oa = (_unlist(f.get("opt_a")) or "").strip()
-            ob = (_unlist(f.get("opt_b")) or "").strip()
-            oc = (_unlist(f.get("opt_c")) or "").strip()
-            od = (_unlist(f.get("opt_d")) or "").strip()
-            ci = to_int(f.get("correct_idx"), 0) or 0
-            pts = to_float(f.get("points"), 1.0) or 1.0
-            if not q or not oa or not ob:
-                c.close(); return self.err(u, "សូមបំពេញសំណួរ និងជម្រើស A, B។")
-            if ci < 0 or ci > 3:
-                ci = 0
-            c.execute(
-                "insert into quiz_questions(item_id,q,opt_a,opt_b,opt_c,opt_d,correct_idx,points) "
-                "values(?,?,?,?,?,?,?,?)", (iid, q, oa, ob, oc, od, ci, pts))
+            qtype = _unlist(f.get("qtype")) or "mc"
+            key = {"tf": "correct_tf", "short": "correct_short"}.get(qtype, "correct_idx")
+            row, error = parse_question(
+                qtype, *[_unlist(f.get(k)) for k in ("q", "opt_a", "opt_b", "opt_c", "opt_d", key, "points")])
+            if error:
+                c.close(); return self.err(u, error)
+            insert_question(c, iid, row)
             c.commit(); c.close()
             return self.go(f"/item/{iid}/quiz_edit", msg="បានបន្ថែមសំណួរ។")
+
+        m = re.fullmatch(r"/item/(\d+)/(quiz_import|quiz_shuffle|quiz_reset)", p)
+        if m:
+            iid, action = int(m[1]), m[2]
+            c = db()
+            it = c.execute("select * from items where id=? and kind='quiz'", (iid,)).fetchone()
+            if not it or not can_manage_class(c, u, it["class_id"]):
+                c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
+            back, msg = f"/item/{iid}/quiz_edit", "បានរក្សាទុក។"
+            if action == "quiz_shuffle":
+                c.execute("update items set shuffle=? where id=?", (1 if f.get("shuffle") else 0, iid))
+            elif action == "quiz_reset":
+                sid = to_int(f.get("student_id"), 0)
+                c.execute("delete from quiz_attempts where item_id=? and student_id=?", (iid, sid))
+                log_act(c, u["id"], "quiz_reset", f"item_id={iid} student_id={sid}")
+                back, msg = f"/item/{iid}", "សិស្សអាចធ្វើម្តងទៀតបាន។"
+            else:
+                if "file" not in files:
+                    c.close(); return self.err(u, "សូមជ្រើសឯកសារ CSV។")
+                try:
+                    lines = list(csv.reader(io.StringIO(files["file"][1].decode("utf-8-sig"), newline="")))
+                except (UnicodeDecodeError, csv.Error):
+                    c.close(); return self.err(u, "សូមរក្សាទុកឯកសារជា CSV UTF-8។")
+                if not lines or [x.strip().lower() for x in lines[0]] != QUIZ_CSV_HEAD:
+                    c.close(); return self.err(u, "ជួរទីមួយត្រូវតែជា៖ " + ",".join(QUIZ_CSV_HEAD))
+                rows, errors = [], []
+                for n, line in enumerate(lines[1:], 2):
+                    if not any(x.strip() for x in line):
+                        continue
+                    row, error = parse_question(*(line + [""] * 8)[:8])
+                    if error:
+                        errors.append(f"ជួរ {n}: {error}")
+                    else:
+                        rows.append(row)
+                if errors or not rows or len(rows) > 200:
+                    c.close()
+                    return self.err(u, "; ".join(errors[:5]) or "ត្រូវមានសំណួរពី ១ ដល់ ២០០។")
+                for row in rows:
+                    insert_question(c, iid, row)
+                msg = f"បាន Import {len(rows)} សំណួរ។"
+            c.commit(); c.close()
+            return self.go(back, msg=msg)
 
         m = re.fullmatch(r"/quiz_questions/(\d+)/delete", p)
         if m:
@@ -3499,9 +3712,10 @@ class H(BaseHTTPRequestHandler):
             body = (_unlist(f.get("body")) or "").strip()
             if not title or not body:
                 return self.err(u, "សូមបំពេញចំណងជើង និងខ្លឹមសារ។")
-            if cid and not is_admin(u) and not member(c, u, cid):
-                return self.err(u, "គ្មានសិទ្ធិសម្រាប់ថ្នាក់នេះ។", 403)
             c = db()
+            if cid and not is_admin(u) and not member(c, u, cid):
+                c.close()
+                return self.err(u, "គ្មានសិទ្ធិសម្រាប់ថ្នាក់នេះ។", 403)
             c.execute(
                 "insert into announcements(class_id,title,body,author_id,at) values(?,?,?,?,?)",
                 (cid, title, body, u["id"], now()))
