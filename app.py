@@ -465,6 +465,8 @@ button{border-radius:8px}
 a.secondary,a.sm{display:inline-flex;align-items:center;padding:5px 12px;border:1px solid var(--ln);border-radius:8px;background:var(--bg);text-decoration:none;font-size:.84rem;white-space:nowrap}
 a.secondary:hover,a.sm:hover{border-color:var(--a)}
 a > button{margin-top:0}
+.card .row a{background:var(--a);color:#fff;border-color:var(--a);padding:5px 10px;font-size:.84rem}
+.card .row a:hover{opacity:.9}
 .sf{display:inline-block;vertical-align:bottom;margin:0 16px 8px 0}
 @media(max-width:640px){header{position:static;padding:10px 14px}.nav-links{flex-wrap:nowrap;overflow-x:auto;width:100%}.nav-links>*{flex:none;white-space:nowrap}.tbl td .row{flex-wrap:nowrap}.grid{grid-template-columns:1fr}.tabs{flex-wrap:nowrap;overflow-x:auto}td,th{padding:8px}}
 @media print{
@@ -574,10 +576,10 @@ def page(title, body, u=None, qs=None, c=None):
     top_btn = '<button type="button" class="secondary top-btn" onclick="window.scrollTo({top:0,behavior:\'smooth\'})">&uarr; ទៅលើ</button>' if u else ""
     return (f'<!doctype html><html lang="km"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{E(title)} - {E(school_name)}</title>'
-            f'<link rel="stylesheet" href="/static/app.css?v=7">{THEME_BOOTSTRAP}</head><body>'
+            f'<link rel="stylesheet" href="/static/app.css?v={asset_version(CSS)}">{THEME_BOOTSTRAP}</head><body>'
             f'<header><a class="brand" href="/">{E(school_name)}</a>{who}</header>'
             f'<main>{bn}{body}</main>{top_btn}'
-            f'<script src="/static/app.js?v=7"></script></body></html>')
+            f'<script src="/static/app.js?v={asset_version(UI_JS)}"></script></body></html>')
 
 
 def login_page(msg=""):
@@ -957,6 +959,11 @@ def present_result_html(c, it, sid):
         result = f'<p><b>ពិន្ទុសរុប៖ {E(r["total"])} / {E(it["max_score"])}{note}</b></p><p>{E(r["feedback"])}</p>'
     return (f'<h2>លក្ខខណ្ឌដាក់ពិន្ទុ</h2><div class="tbl"><table><thead><tr><th>លក្ខខណ្ឌ</th>'
             f'<th>ប្រភេទ</th><th>ពិន្ទុ</th></tr></thead><tbody>{trs}</tbody></table></div>{result}')
+
+
+def asset_version(text):
+    # changes whenever the file changes, so browsers never keep an old copy
+    return hashlib.sha256(text.encode()).hexdigest()[:10]
 
 
 class H(BaseHTTPRequestHandler):
