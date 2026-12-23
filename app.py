@@ -4182,7 +4182,8 @@ class H(BaseHTTPRequestHandler):
 
 # ============== Main ==============
 def main():
-    port = 8000
+    # hosts such as Render pass the port in the PORT environment variable
+    port = to_int(os.environ.get("PORT"), 8000)
     if len(sys.argv) > 1:
         p = to_int(sys.argv[1])
         if p:
