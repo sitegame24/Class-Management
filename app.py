@@ -1553,6 +1553,8 @@ class H(BaseHTTPRequestHandler):
                 pin_lbl = "ដោះ Pin" if i["pinned"] else "Pin"
                 actions = (f'<td><div class="row"><a href="/item/{i["id"]}/edit">កែ</a>'
                            f'{quiz_btn}{grp_btn}'
+                           + (f' <a href="/item/{i["id"]}/present"><b>📝 ដាក់ពិន្ទុ</b></a> ' if i["kind"] == "present" else '')
+                           + f''
                            f'<form method="post" action="/item/{i["id"]}/pin" style="display:inline">'
                            f'{csrf_field(u)}<button class="secondary sm">{pin_lbl}</button></form>'
                            f'{toggle_form}'
@@ -2235,6 +2237,10 @@ class H(BaseHTTPRequestHandler):
                 + ('<span class="badge-pin">📌</span>' if it["pinned"] else '')
                 + f'<span class="mu">ថ្នាក់៖ <a href="/class/{cid}">{E(cl["name"])}</a></span></div>')
 
+        if T and it["kind"] == "present":
+            head += (f'<div class="box"><a href="/item/{iid}/present">'
+                     f'<button type="button">📝 ដាក់ពិន្ទុក្រុម</button></a></div>')
+
         meta = ""
         if it["opens"]:
             meta += f'<p><b>ម៉ោងបើក៖</b> {nice(it["opens"])}</p>'
@@ -2274,7 +2280,7 @@ class H(BaseHTTPRequestHandler):
 
         # ---- Student submission block ----
         sub_box = ""
-        if not T and it["kind"] in ("homework", "exam"):
+        if not T and it["kind"] in ("homework", "exam", "present"):
             if it["is_group"]:
                 grp = get_student_group(c, iid, u["id"])
                 if not grp:
@@ -2381,6 +2387,18 @@ class H(BaseHTTPRequestHandler):
 
         # ---- Teacher: submissions ----
         subs_html = ""
+        if T and it["kind"] == "present":
+            trs = ""
+            for g, members in item_groups_list(c, iid):
+                sr = get_group_sub(c, iid, g["id"])
+                link = (f'<a href="/file/sub/{sr["id"]}">{E(sr["fname"])}</a> '
+                        f'<span class="mu">{nice(sr["at"])}</span>'
+                        + (' <span class="bad">(យឺត)</span>' if sr["late"] else '')
+                        ) if sr else '<span class="mu">មិនទាន់ផ្ញើ</span>'
+                trs += f'<tr><td>{E(g["name"])}</td><td>{link}</td></tr>'
+            if trs:
+                subs_html += (f'<h2>ស្លាយរបស់ក្រុម</h2><div class="tbl"><table><thead><tr>'
+                              f'<th>ក្រុម</th><th>ឯកសារ</th></tr></thead><tbody>{trs}</tbody></table></div>')
         if T and it["kind"] in ("homework", "exam"):
             if it["is_group"]:
                 groups = item_groups_list(c, iid)
@@ -2803,10 +2821,13 @@ class H(BaseHTTPRequestHandler):
         body = (
             f'<p><a href="/item/{iid}">&larr; ត្រឡប់ទៅធាតុ</a></p>'
             f'<h1>គ្រប់គ្រងក្រុម — {E(it["title"])}</h1>'
-            f'<div class="box" style="border-left:4px solid var(--a)">'
-            f'<b>លក្ខខណ្ឌចូល៖</b> សិស្សត្រូវតែនៅក្នុងក្រុម ដើម្បីមើល/ផ្ញើកិច្ចការនេះ។ '
-            f'ការផ្ញើនិងពិន្ទុត្រូវបានចែករំលែកសម្រាប់សមាជិកទាំងអស់។</div>'
-            f'{new_group_form}'
+            + (f'<div class="box"><a href="/item/{iid}/present"><button type="button">📝 ដាក់ពិន្ទុក្រុម</button></a> '
+               f'<span class="mu">ពិន្ទុរបស់សមាជិកម្នាក់ៗអាចខុសគ្នា។</span></div>'
+               if it["kind"] == "present" else
+               '<div class="box" style="border-left:4px solid var(--a)">'
+               '<b>លក្ខខណ្ឌចូល៖</b> សិស្សត្រូវតែនៅក្នុងក្រុម ដើម្បីមើល/ផ្ញើកិច្ចការនេះ។ '
+               'ការផ្ញើនិងពិន្ទុត្រូវបានចែករំលែកសម្រាប់សមាជិកទាំងអស់។</div>')
+            +             f'{new_group_form}'
             f'{groups_html or "<p class=mu>មិនទាន់មានក្រុមទេ។ សូមបង្កើតក្រុមខាងលើ។</p>"}')
         self.send(200, page("គ្រប់គ្រងក្រុម", body, u, qs))
 
@@ -3268,7 +3289,7 @@ class H(BaseHTTPRequestHandler):
             it = c.execute("select * from items where id=?", (iid,)).fetchone()
             if not it or not member(c, u, it["class_id"]):
                 c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
-            if it["kind"] not in ("homework", "exam"):
+            if it["kind"] not in ("homework", "exam", "present"):
                 c.close(); return self.err(u, "ធាតុនេះមិនអាចផ្ញើបាន។")
             if not it["submissions_open"]:
                 c.close(); return self.err(u, "បិទការផ្ញើ។")
