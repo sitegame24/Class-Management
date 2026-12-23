@@ -389,7 +389,7 @@ CSS = """
 html[data-theme="dark"]{--bg:#0f1820;--s:#17232d;--ink:#e8eff4;--mu:#93a4b1;--ln:#2b3b48;--a:#6fa3d8;--ok:#4cbfa3;--bad:#e57aa0;--warn:#e5a94c}
 @media(prefers-color-scheme:dark){html:not([data-theme="light"]){--bg:#0f1820;--s:#17232d;--ink:#e8eff4;--mu:#93a4b1;--ln:#2b3b48;--a:#6fa3d8;--ok:#4cbfa3;--bad:#e57aa0;--warn:#e5a94c}}
 *{box-sizing:border-box}html{scroll-behavior:smooth}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "Khmer OS Battambang","Battambang",Arial,sans-serif}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "Khmer OS Battambang","Battambang","Noto Sans Khmer","Leelawadee UI",Arial,sans-serif}
 header{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:10px 24px;background:var(--s);border-bottom:1px solid var(--ln);flex-wrap:wrap;position:sticky;top:0;z-index:20;box-shadow:0 1px 4px rgba(0,0,0,.04)}
 header a,main a{color:var(--a)}
 .brand{font-weight:700;text-decoration:none;font-size:1.1rem;color:var(--ink)!important;display:inline-flex;align-items:center;gap:8px;white-space:nowrap}
@@ -444,6 +444,26 @@ td input[type=text]{width:auto;min-width:75px}
 .post-item:first-child{border-top:0;padding-top:0}
 .post-reply{padding:8px 0 8px 20px;border-top:1px dashed var(--ln);margin-top:8px}
 .print-only{display:none}
+.stat-card{border-top:3px solid var(--a);border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,.05)}
+.grid{grid-template-columns:repeat(auto-fill,minmax(320px,1fr))}
+.card{border-radius:14px;box-shadow:0 2px 8px rgba(0,0,0,.05);transition:box-shadow .15s,border-color .15s}
+.card:hover{border-color:var(--a);box-shadow:0 6px 18px rgba(0,0,0,.09)}
+.card b{font-size:1.2rem}
+.row > a,.card .row a,td a[href$="/edit"],td a[href$="/groups"],td a[href$="/present"],td a[href$="/quiz_edit"]{display:inline-flex;align-items:center;gap:4px;padding:5px 9px;border:1px solid var(--ln);border-radius:8px;background:var(--bg);text-decoration:none;font-size:.86rem;white-space:nowrap}
+.row > a:hover,td a[href$="/edit"]:hover,td a[href$="/groups"]:hover,td a[href$="/present"]:hover{border-color:var(--a)}
+.card .row{gap:6px}.card .row form{margin-left:auto}
+td,th{vertical-align:middle}
+tbody tr:hover{background:rgba(31,111,178,.05)}
+input,select,textarea{border-radius:8px}
+input:focus,select:focus,textarea:focus{border-color:var(--a);background:var(--s);outline:2px solid rgba(31,111,178,.25)}
+input[type=file]{display:block;width:100%;border-style:dashed;padding:10px}
+input::file-selector-button{font:inherit;border:1px solid var(--ln);border-radius:6px;background:var(--s);color:var(--a);padding:4px 12px;margin-right:10px;cursor:pointer}
+button{border-radius:8px}
+.tabs{border-bottom:0;gap:6px;flex-wrap:wrap;background:var(--s);border:1px solid var(--ln);border-radius:12px;padding:6px}
+.tab{border:0;border-radius:8px}
+.tab.active{background:var(--a);color:#fff!important}
+.sf{display:inline-block;vertical-align:bottom;margin:0 16px 8px 0}
+@media(max-width:640px){header{position:static;padding:10px 14px}.nav-links{flex-wrap:nowrap;overflow-x:auto;width:100%}.nav-links>*{flex:none;white-space:nowrap}.tbl td .row{flex-wrap:nowrap}.grid{grid-template-columns:1fr}.tabs{flex-wrap:nowrap;overflow-x:auto}td,th{padding:8px}}
 @media print{
   header,.nav-links,.tabs,.top-btn,button,.no-print,form{display:none!important}
   body{background:#fff}
@@ -2691,8 +2711,8 @@ class H(BaseHTTPRequestHandler):
         c.close()
 
         def box(name, i, mx, val):
-            return (f'<label>{E(rows[i][0])} (/{mx:g})</label><input type="number" name="{name}" '
-                    f'value="{E(val)}" min="0" max="{mx:g}" step="any" style="width:110px">')
+            return (f'<div class="sf"><label>{E(rows[i][0])} (/{mx:g})</label><input type="number" name="{name}" '
+                    f'value="{E(val)}" min="0" max="{mx:g}" step="any" style="width:110px"></div>')
 
         forms = ""
         for g, members in groups:
