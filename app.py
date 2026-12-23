@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Student portal — Class-focused edition.
 Run: python3 app.py [port]   (Python 3.9+; Windows: pip install tzdata)"""
-import os, re, sys, math, csv, io, json, base64, time, hmac, uuid, html, sqlite3, secrets, hashlib, zipfile
+import os, re, sys, math, csv, io, json, time, hmac, uuid, html, sqlite3, secrets, hashlib, zipfile
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -285,9 +285,16 @@ create table if not exists item_group_members(group_id int,student_id int,primar
     c.close()
 
 
+def max_upload_mb():
+    c = db()
+    mb = to_int(get_setting(c, "max_mb", str(MAX_MB)), MAX_MB)
+    c.close()
+    return mb
+
+
 def save(fn, data):
-    ext = fn.rsplit(".", 1)[-1].lower() if "." in fn else ""
-    if ext not in ALLOWED or len(data) > MAX_MB * 1024 * 1024:
+    ext = file_ext(fn)
+    if ext not in ALLOWED or len(data) > max_upload_mb() * 1024 * 1024:
         return None
     name = uuid.uuid4().hex + "." + ext
     with open(os.path.join(UP, name), "wb") as fh:
@@ -760,6 +767,12 @@ class H(BaseHTTPRequestHandler):
             (th,)).fetchone()
         if not r:
             c.close(); return None
+        days = to_int(get_setting(c, "session_days", "30"), 30)
+        cutoff = (datetime.now(TZ) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M")
+        if r["last_used"] and r["last_used"] < cutoff:
+            c.execute("delete from sessions where tok=?", (th,))
+            c.commit(); c.close()
+            return None
         cur_hour = now()[:13]
         if (r["last_used"] or "")[:13] != cur_hour:
             c.execute("update sessions set last_used=? where tok=?", (now(), th))
@@ -814,7 +827,8 @@ class H(BaseHTTPRequestHandler):
 
     def form(self):
         n = to_int(self.headers.get("Content-Length", 0), 0)
-        if n > MAX_MB * 1024 * 1024 + 200000:
+        if n > max_upload_mb() * 1024 * 1024 + 200000:
+            self.close_connection = True
             return None
         raw = self.rfile.read(max(0, n))
         ct = self.headers.get("Content-Type", "")
@@ -1864,7 +1878,8 @@ class H(BaseHTTPRequestHandler):
                      f'<textarea name="body" placeholder="សរសេរមតិយោបល់គ្រូ...">{E(note)}</textarea>'
                      f'<button>រក្សាទុកមតិ</button></form>')
         self.send(200, page("ព្រឹត្តិបត្រពិន្ទុ", body, u, qs))
-def class_analytics(self, u, cid, qs):
+
+    def class_analytics(self, u, cid, qs):
         c = db()
         if not can_manage_class(c, u, cid):
             c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
@@ -1888,11 +1903,9 @@ def class_analytics(self, u, cid, qs):
                     "select avg(cast(score as real)) from subs where item_id=? "
                     "and score<>'' and score is not null", (it["id"],)).fetchone()[0]
             rate = (n_sub / n_stu * 100) if n_stu else 0
-            item_stats.append({
-                "title": it["title"], "kind": it["kind"],
-                "n_sub": n_sub or 0, "n_stu": n_stu,
-                "avg": avg_sc, "max": to_float(it["max_score"], 0), "rate": rate
-            })
+            item_stats.append({"title": it["title"], "kind": it["kind"],
+                               "n_sub": n_sub or 0, "n_stu": n_stu,
+                               "avg": avg_sc, "max": to_float(it["max_score"], 0), "rate": rate})
         students = c.execute(
             "select u.id,u.name from users u join enroll e on e.student_id=u.id "
             "where e.class_id=? order by u.name", (cid,)).fetchall()
@@ -1924,66 +1937,41 @@ def class_analytics(self, u, cid, qs):
         miss_stats.sort(key=lambda x: -x["miss"])
         c.close()
 
-        item_rows = []
-        for it in item_stats:
-            avg_txt = "-"
-            if it["avg"] is not None:
-                avg_txt = "{:.1f}".format(it["avg"])
-            max_txt = "-"
-            if it["max"]:
-                max_txt = "{:g}".format(it["max"])
-            row = (
-                "<tr>"
-                "<td>" + E(it["title"]) + "</td>"
-                "<td><span class=\"tag\">" + E(KINDS[it["kind"]]) + "</span></td>"
-                "<td>{} / {} ({:.0f}%)</td>".format(it["n_sub"], it["n_stu"], it["rate"])
-                + "<td>" + E(avg_txt) + "</td>"
-                "<td>" + E(max_txt) + "</td>"
-                "</tr>"
-            )
-            item_rows.append(row)
-        item_trs = "".join(item_rows)
+        item_trs = "".join(
+            f'<tr><td>{E(it["title"])}</td>'
+            f'<td><span class="tag">{KINDS[it["kind"]]}</span></td>'
+            f'<td>{it["n_sub"]} / {it["n_stu"]} ({it["rate"]:.0f}%)</td>'
+            f'<td>{format(it["avg"], ".1f") if it["avg"] is not None else "-"}</td>'
+            f'<td>{format(it["max"], "g") if it["max"] else "-"}</td></tr>' for it in item_stats)
 
-        att_rows_html = []
-        for a in att_stats[:10]:
-            pct_txt = "-"
-            if a["pct"] is not None:
-                pct_txt = "{:.1f}%".format(a["pct"])
-            att_rows_html.append(
-                "<tr><td>" + E(a["name"]) + "</td>"
-                "<td>" + str(a["total"]) + "</td>"
-                "<td>" + E(pct_txt) + "</td></tr>"
-            )
-        att_trs = "".join(att_rows_html)
+        att_trs = "".join(
+            f'<tr><td>{E(a["name"])}</td><td>{a["total"]}</td>'
+            f'<td>{format(a["pct"], ".1f") + "%" if a["pct"] is not None else "-"}</td></tr>'
+            for a in att_stats[:10])
 
-        miss_rows_html = []
-        for m in miss_stats[:10]:
-            cls_bad = "bad" if m["miss"] > 0 else ""
-            miss_rows_html.append(
-                "<tr><td>" + E(m["name"]) + "</td>"
-                "<td class=\"" + cls_bad + "\">" + str(m["miss"]) + "</td>"
-                "<td>" + str(m["total"]) + "</td></tr>"
-            )
-        miss_trs = "".join(miss_rows_html)
+        miss_trs = "".join(
+            f'<tr><td>{E(m["name"])}</td>'
+            f'<td class="{"bad" if m["miss"] > 0 else ""}">{m["miss"]}</td>'
+            f'<td>{m["total"]}</td></tr>' for m in miss_stats[:10])
 
-        body = (
-            f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
-            f'<h1>វិភាគ — {E(cl["name"])}</h1>'
-            f'{class_tabs(cid, "analytics", True)}'
-            f'<h2>អត្រាដាក់ស្នើតាមធាតុ</h2>'
-            f'<div class="tbl"><table><thead><tr><th>ចំណងជើង</th><th>ប្រភេទ</th>'
-            f'<th>ដាក់ស្នើ</th><th>មធ្យម</th><th>អតិបរមា</th></tr></thead>'
-            f'<tbody>{item_trs or "<tr><td colspan=5 class=mu>គ្មានធាតុ</td></tr>"}</tbody></table></div>'
-            f'<h2>វត្តមានទាបបំផុត</h2>'
-            f'<div class="tbl"><table><thead><tr><th>សិស្ស</th>'
-            f'<th>ម៉ោងសរុប</th><th>%</th></tr></thead>'
-            f'<tbody>{att_trs or "<tr><td colspan=3 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>'
-            f'<h2>សិស្សមិនដាក់ស្នើច្រើនបំផុត</h2>'
-            f'<div class="tbl"><table><thead><tr><th>សិស្ស</th>'
-            f'<th>មិនដាក់ស្នើ</th><th>សរុប</th></tr></thead>'
-            f'<tbody>{miss_trs or "<tr><td colspan=3 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>'
-        )
+        body = (f'<p><a href="/class/{cid}">&larr; ត្រឡប់ទៅថ្នាក់រៀន</a></p>'
+                f'<h1>វិភាគ — {E(cl["name"])}</h1>'
+                f'{class_tabs(cid, "analytics", True)}'
+                f'<h2>អត្រាដាក់ស្នើតាមធាតុ</h2>'
+                f'<div class="tbl"><table><thead><tr><th>ចំណងជើង</th><th>ប្រភេទ</th>'
+                f'<th>ដាក់ស្នើ</th><th>មធ្យម</th><th>អតិបរមា</th></tr></thead>'
+                f'<tbody>{item_trs or "<tr><td colspan=5 class=mu>គ្មានធាតុ</td></tr>"}</tbody></table></div>'
+                f'<h2>វត្តមានទាបបំផុត</h2>'
+                f'<div class="tbl"><table><thead><tr><th>សិស្ស</th>'
+                f'<th>ម៉ោងសរុប</th><th>%</th></tr></thead>'
+                f'<tbody>{att_trs or "<tr><td colspan=3 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>'
+                f'<h2>សិស្សមិនដាក់ស្នើច្រើនបំផុត</h2>'
+                f'<div class="tbl"><table><thead><tr><th>សិស្ស</th>'
+                f'<th>មិនដាក់ស្នើ</th><th>សរុប</th></tr></thead>'
+                f'<tbody>{miss_trs or "<tr><td colspan=3 class=mu>គ្មានទិន្នន័យ</td></tr>"}</tbody></table></div>')
         self.send(200, page("វិភាគ", body, u, qs))
+
+    def class_settings(self, u, cid, qs):
         c = db()
         if not can_manage_class(c, u, cid):
             c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
@@ -2010,7 +1998,8 @@ def class_analytics(self, u, cid, qs):
                 f'<b>បង្កើតកូដចូលថ្នាក់ថ្មី</b><br>'
                 f'<button class="secondary">បង្កើតកូដថ្មី</button></form>')
         self.send(200, page("ការកំណត់ថ្នាក់", body, u, qs))
-    ​​​​​​def itempage(self, u, iid, qs):
+
+    def itempage(self, u, iid, qs):
         c = db()
         it = c.execute("select * from items where id=?", (iid,)).fetchone()
         if not it:
@@ -2589,7 +2578,7 @@ def class_analytics(self, u, cid, qs):
         mime = MIME_TYPES.get(ext, "application/octet-stream")
         disp = "inline" if inline else "attachment"
         self.send(200, data, mime,
-                  [("Content-Disposition", f'{disp}; filename="{quote(fname)}"')])
+                  [("Content-Disposition", f"{disp}; filename*=UTF-8''{quote(fname, safe='')}")])
 
     def join_page(self, u, qs):
         body = (
@@ -2826,23 +2815,26 @@ def class_analytics(self, u, cid, qs):
             if "file" in files:
                 fn, data = files["file"]
                 stored = save(fn, data)
-                if stored:
-                    fname = fn
+                if not stored:
+                    c.close(); return self.err(u, "ឯកសារមិនត្រឹមត្រូវ ឬធំពេក។")
+                fname = fn
             targets = [cid]
             for k, v in f.items():
                 if k.startswith("extra_c") and v:
                     try:
                         tcid = int(k[7:])
-                        if tcid != cid:
+                        if tcid != cid and can_manage_class(c, u, tcid):
                             targets.append(tcid)
                     except ValueError:
                         pass
             for tcid in targets:
+                # each class gets its own copy, so deleting one item keeps the others
+                f_stored = stored if tcid == cid else copy_stored_file(stored)
                 c.execute(
                     "insert into items(class_id,kind,title,info,file,fname,opens,due,"
                     "max_score,allow_resubmit,submissions_open,link_url,duration_min,pinned,is_group) "
                     "values(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)",
-                    (tcid, kind, title, info, stored, fname, opens, due, ms,
+                    (tcid, kind, title, info, f_stored, fname, opens, due, ms,
                      allow_re, link, dur, pinned, is_group))
             c.commit(); c.close()
             return self.go(f"/class/{cid}", msg="បានបង្ហោះធាតុ។")
@@ -2861,7 +2853,7 @@ def class_analytics(self, u, cid, qs):
             if kind not in KINDS:
                 kind = it["kind"]
             title = (_unlist(f.get("title")) or "").strip() or it["title"]
-            info = _unlist(f.get("info")) or it["info"]
+            info = _unlist(f["info"]) if "info" in f else it["info"]
             link = safe_external_url(f.get("link_url"))
             opens = _unlist(f.get("opens")) if valid_dt(f.get("opens")) else ""
             due = _unlist(f.get("due")) if valid_dt(f.get("due")) else ""
@@ -2875,9 +2867,10 @@ def class_analytics(self, u, cid, qs):
             if "file" in files:
                 fn, data = files["file"]
                 new = save(fn, data)
-                if new:
-                    rm_file(it["file"])
-                    stored, fname = new, fn
+                if not new:
+                    c.close(); return self.err(u, "ឯកសារមិនត្រឹមត្រូវ ឬធំពេក។")
+                rm_file(it["file"])
+                stored, fname = new, fn
             c.execute(
                 "update items set kind=?,title=?,info=?,file=?,fname=?,opens=?,due=?,"
                 "max_score=?,allow_resubmit=?,submissions_open=?,link_url=?,"
@@ -2941,6 +2934,8 @@ def class_analytics(self, u, cid, qs):
                 c.close(); return self.err(u, "ធាតុនេះមិនអាចផ្ញើបាន។")
             if not it["submissions_open"]:
                 c.close(); return self.err(u, "បិទការផ្ញើ។")
+            if it["opens"] and now() < it["opens"]:
+                c.close(); return self.err(u, "មិនទាន់ដល់ពេលផ្ញើ។")
             is_grp = bool(it["is_group"])
             grp = None
             if is_grp:
@@ -3050,6 +3045,10 @@ def class_analytics(self, u, cid, qs):
             if existing and existing["submitted_at"]:
                 c.close(); return self.go(f"/item/{iid}", msg="បានធ្វើរួចហើយ។")
             if not existing:
+                t = now()
+                if (not it["submissions_open"] or (it["opens"] and t < it["opens"])
+                        or (it["due"] and t > it["due"])):
+                    c.close(); return self.err(u, "Quiz នេះមិនទាន់បើក ឬបានបិទហើយ។")
                 c.execute(
                     "insert into quiz_attempts(item_id,student_id,answers_json,score,"
                     "max_score,started_at) values(?,?,'{}',0,0,?)",
