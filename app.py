@@ -2010,8 +2010,7 @@ def class_analytics(self, u, cid, qs):
                 f'<b>បង្កើតកូដចូលថ្នាក់ថ្មី</b><br>'
                 f'<button class="secondary">បង្កើតកូដថ្មី</button></form>')
         self.send(200, page("ការកំណត់ថ្នាក់", body, u, qs))
-
-    def itempage(self, u, iid, qs):
+    ​​​​​​def itempage(self, u, iid, qs):
         c = db()
         it = c.execute("select * from items where id=?", (iid,)).fetchone()
         if not it:
