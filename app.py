@@ -2692,7 +2692,7 @@ class H(BaseHTTPRequestHandler):
 
         def box(name, i, mx, val):
             return (f'<label>{E(rows[i][0])} (/{mx:g})</label><input type="number" name="{name}" '
-                    f'value="{E(val)}" min="0" max="{mx:g}" step="0.5" style="width:110px">')
+                    f'value="{E(val)}" min="0" max="{mx:g}" step="any" style="width:110px">')
 
         forms = ""
         for g, members in groups:
@@ -2731,6 +2731,11 @@ class H(BaseHTTPRequestHandler):
         rubric_text = it["rubric"] or DEFAULT_RUBRIC
         body = (f'<p><a href="/item/{iid}">&larr; ត្រឡប់ក្រោយ</a></p><h1>ដាក់ពិន្ទុបទបង្ហាញ — {E(it["title"])}</h1>'
                 f'<p><a href="/item/{iid}/groups">បង្កើត / កែក្រុម</a></p>{warn}'
+                f'<form class="box" method="post" action="/item/{iid}/present/total">{csrf_field(u)}'
+                f'<label>ពិន្ទុសរុប (ឧ. 50 ឬ 100)</label>'
+                f'<input type="number" name="total" value="{sum(r[1] for r in rows):g}" min="1" max="1000" step="any" required style="width:140px">'
+                f'<p class="mu">លក្ខខណ្ឌ និងពិន្ទុដែលបានដាក់រួច នឹងប្ដូរតាមសមាមាត្រ។</p>'
+                f'<button>ប្ដូរពិន្ទុសរុប</button></form>'
                 f'<form class="box" method="post" action="/item/{iid}/present/rubric">{csrf_field(u)}'
                 f'<label>លក្ខខណ្ឌ (មួយបន្ទាត់៖ ឈ្មោះ|ពិន្ទុ|g ឬ i)</label>'
                 f'<textarea name="rubric" rows="6">{E(rubric_text)}</textarea><button>រក្សាទុកលក្ខខណ្ឌ</button></form>'
@@ -2743,6 +2748,28 @@ class H(BaseHTTPRequestHandler):
         if not it or not can_manage_class(c, u, it["class_id"]):
             c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
         back = f"/item/{iid}/present"
+        if target == "total":
+            total = to_float(_unlist(f.get("total")), None)
+            if total is None or not 1 <= total <= 1000:
+                c.close(); return self.err(u, "ពិន្ទុសរុបត្រូវនៅចន្លោះ ១ ដល់ ១០០០។")
+            old = get_rubric(it)
+            factor = total / sum(r[1] for r in old)
+            new = [round(r[1] * factor, 2) for r in old[:-1]]
+            new.append(round(total - sum(new), 2))  # last row absorbs rounding
+            if min(new) <= 0:
+                c.close(); return self.err(u, "ពិន្ទុសរុបតូចពេកសម្រាប់លក្ខខណ្ឌទាំងនេះ។")
+            text = "\n".join(f"{n}|{mx:g}|{k}" for (n, _, k), mx in zip(old, new))
+            c.execute("update items set rubric=? where id=?", (text, iid))
+            for r in c.execute("select * from present_scores where item_id=?", (iid,)).fetchall():
+                values = [min(round(float(v) * nm / o[1], 2), nm)
+                          for v, o, nm in zip(json.loads(r["detail"]), old, new)]
+                c.execute("update present_scores set total=?,detail=? where item_id=? and student_id=?",
+                          (f"{round(sum(values), 2):g}", json.dumps([f"{v:g}" for v in values]),
+                           iid, r["student_id"]))
+            sync_present(c)
+            log_act(c, u["id"], "present_total", f"item_id={iid} total={total:g}")
+            c.commit(); c.close()
+            return self.go(back, msg=f"ពិន្ទុសរុបឥឡូវគឺ {total:g}។")
         if target == "rubric":
             text = (_unlist(f.get("rubric")) or "").replace("\r", "").strip()
             if c.execute("select 1 from present_scores where item_id=?", (iid,)).fetchone():
@@ -3556,7 +3583,7 @@ class H(BaseHTTPRequestHandler):
             c.commit(); c.close()
             return self.go(f"/item/{it['id']}/quiz_edit")
 
-        m = re.fullmatch(r"/item/(\d+)/present/(rubric|\d+)", p)
+        m = re.fullmatch(r"/item/(\d+)/present/(rubric|total|\d+)", p)
         if m:
             return self.present_save(u, int(m[1]), m[2], f)
 
