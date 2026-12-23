@@ -1865,7 +1865,7 @@ class H(BaseHTTPRequestHandler):
                      f'<button>រក្សាទុកមតិ</button></form>')
         self.send(200, page("ព្រឹត្តិបត្រពិន្ទុ", body, u, qs))
 
-       def class_analytics(self, u, cid, qs):
+def class_analytics(self, u, cid, qs):
         c = db()
         if not can_manage_class(c, u, cid):
             c.close(); return self.err(u, "គ្មានសិទ្ធិ។", 403)
